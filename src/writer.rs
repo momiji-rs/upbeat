@@ -10,7 +10,9 @@ use tokio::time::MissedTickBehavior;
 use crate::error::{Result, UpbeatError};
 use crate::incident::Transition;
 use crate::model::{
-    Event, Incident, IncidentNote, MonitorSpec, NotificationChannel, OutboxItem, ProbeResult,
+    Event, Incident, IncidentNote, IncidentPostmortem, IncidentUpdate, IncidentUpdatePhase,
+    MaintenanceWindow, MonitorSpec, NotificationChannel, OutboxItem, ProbeResult, Subscriber,
+    SubscriberKind, SubscriberOutboxItem,
 };
 use crate::storage::Storage;
 
@@ -99,6 +101,63 @@ enum WriteCommand {
         raw_days: u32,
         reply: oneshot::Sender<Result<(usize, usize)>>,
     },
+    AddIncidentUpdate {
+        incident_id: i64,
+        phase: IncidentUpdatePhase,
+        author: String,
+        body: String,
+        reply: oneshot::Sender<Result<IncidentUpdate>>,
+    },
+    UpdateIncidentDetails {
+        incident_id: i64,
+        title: Option<String>,
+        severity: Option<String>,
+        postmortem: Option<IncidentPostmortem>,
+        reply: oneshot::Sender<Result<Incident>>,
+    },
+    UpsertMaintenance {
+        window: Box<MaintenanceWindow>,
+        reply: oneshot::Sender<Result<MaintenanceWindow>>,
+    },
+    DeleteMaintenance {
+        id: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    CreateSubscriber {
+        kind: SubscriberKind,
+        target: String,
+        secret: Option<String>,
+        monitor_ids: Vec<String>,
+        incident_id: Option<i64>,
+        base_url: Option<String>,
+        reply: oneshot::Sender<Result<Subscriber>>,
+    },
+    ConfirmSubscriber {
+        confirm_token: String,
+        reply: oneshot::Sender<Result<Option<Subscriber>>>,
+    },
+    UnsubscribeByToken {
+        unsubscribe_token: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    DeleteSubscriber {
+        id: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    ClaimDueSubscriberOutbox {
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<SubscriberOutboxItem>>>,
+    },
+    MarkSubscriberOutboxDelivered {
+        outbox_id: i64,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    MarkSubscriberOutboxFailed {
+        outbox_id: i64,
+        error: String,
+        next_attempt_at: Option<DateTime<Utc>>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     Flush {
         reply: oneshot::Sender<Result<()>>,
     },
@@ -186,6 +245,63 @@ enum DbThreadJob {
     RunRollupAndPrune {
         raw_days: u32,
         reply: oneshot::Sender<Result<(usize, usize)>>,
+    },
+    AddIncidentUpdate {
+        incident_id: i64,
+        phase: IncidentUpdatePhase,
+        author: String,
+        body: String,
+        reply: oneshot::Sender<Result<IncidentUpdate>>,
+    },
+    UpdateIncidentDetails {
+        incident_id: i64,
+        title: Option<String>,
+        severity: Option<String>,
+        postmortem: Option<IncidentPostmortem>,
+        reply: oneshot::Sender<Result<Incident>>,
+    },
+    UpsertMaintenance {
+        window: Box<MaintenanceWindow>,
+        reply: oneshot::Sender<Result<MaintenanceWindow>>,
+    },
+    DeleteMaintenance {
+        id: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    CreateSubscriber {
+        kind: SubscriberKind,
+        target: String,
+        secret: Option<String>,
+        monitor_ids: Vec<String>,
+        incident_id: Option<i64>,
+        base_url: Option<String>,
+        reply: oneshot::Sender<Result<Subscriber>>,
+    },
+    ConfirmSubscriber {
+        confirm_token: String,
+        reply: oneshot::Sender<Result<Option<Subscriber>>>,
+    },
+    UnsubscribeByToken {
+        unsubscribe_token: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    DeleteSubscriber {
+        id: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    ClaimDueSubscriberOutbox {
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<SubscriberOutboxItem>>>,
+    },
+    MarkSubscriberOutboxDelivered {
+        outbox_id: i64,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    MarkSubscriberOutboxFailed {
+        outbox_id: i64,
+        error: String,
+        next_attempt_at: Option<DateTime<Utc>>,
+        reply: oneshot::Sender<Result<()>>,
     },
     Flush {
         reply: oneshot::Sender<Result<()>>,
@@ -487,12 +603,151 @@ impl StorageWriter {
 
     /// Computes hourly/daily rollups and prunes raw checks older than `raw_days`.
     pub async fn run_rollup_and_prune(&self, raw_days: u32) -> Result<(usize, usize)> {
+        self.rpc(|reply| WriteCommand::RunRollupAndPrune { raw_days, reply })
+            .await
+    }
+
+    /// Appends a status-page update entry to an incident timeline.
+    pub async fn add_incident_update(
+        &self,
+        incident_id: i64,
+        phase: IncidentUpdatePhase,
+        author: &str,
+        body: &str,
+    ) -> Result<IncidentUpdate> {
+        self.rpc(|reply| WriteCommand::AddIncidentUpdate {
+            incident_id,
+            phase,
+            author: author.to_owned(),
+            body: body.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Updates public incident metadata (`title`, `severity`) and postmortem/RCA.
+    pub async fn update_incident_details(
+        &self,
+        incident_id: i64,
+        title: Option<String>,
+        severity: Option<String>,
+        postmortem: Option<IncidentPostmortem>,
+    ) -> Result<Incident> {
+        self.rpc(|reply| WriteCommand::UpdateIncidentDetails {
+            incident_id,
+            title,
+            severity,
+            postmortem,
+            reply,
+        })
+        .await
+    }
+
+    /// Creates or updates a scheduled maintenance window.
+    pub async fn upsert_maintenance(&self, window: MaintenanceWindow) -> Result<MaintenanceWindow> {
+        self.rpc(|reply| WriteCommand::UpsertMaintenance {
+            window: Box::new(window),
+            reply,
+        })
+        .await
+    }
+
+    /// Deletes a maintenance window by ID.
+    pub async fn delete_maintenance(&self, id: &str) -> Result<bool> {
+        self.rpc(|reply| WriteCommand::DeleteMaintenance {
+            id: id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Registers a public status page subscriber (queues confirmation email for `Email`).
+    pub async fn create_subscriber(
+        &self,
+        kind: SubscriberKind,
+        target: &str,
+        secret: Option<String>,
+        monitor_ids: Vec<String>,
+        incident_id: Option<i64>,
+        base_url: Option<String>,
+    ) -> Result<Subscriber> {
+        self.rpc(|reply| WriteCommand::CreateSubscriber {
+            kind,
+            target: target.to_owned(),
+            secret,
+            monitor_ids,
+            incident_id,
+            base_url,
+            reply,
+        })
+        .await
+    }
+
+    /// Confirms an email subscriber using `confirm_token`.
+    pub async fn confirm_subscriber(&self, confirm_token: &str) -> Result<Option<Subscriber>> {
+        self.rpc(|reply| WriteCommand::ConfirmSubscriber {
+            confirm_token: confirm_token.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Removes a subscriber using `unsubscribe_token`.
+    pub async fn unsubscribe_by_token(&self, unsubscribe_token: &str) -> Result<bool> {
+        self.rpc(|reply| WriteCommand::UnsubscribeByToken {
+            unsubscribe_token: unsubscribe_token.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Deletes a subscriber by ID.
+    pub async fn delete_subscriber(&self, id: &str) -> Result<bool> {
+        self.rpc(|reply| WriteCommand::DeleteSubscriber {
+            id: id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
+    /// Claims up to `limit` due subscriber outbox records.
+    pub async fn claim_due_subscriber_outbox(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SubscriberOutboxItem>> {
+        self.rpc(|reply| WriteCommand::ClaimDueSubscriberOutbox { limit, reply })
+            .await
+    }
+
+    /// Marks a subscriber outbox item as delivered.
+    pub async fn mark_subscriber_outbox_delivered(&self, outbox_id: i64) -> Result<()> {
+        self.rpc(|reply| WriteCommand::MarkSubscriberOutboxDelivered { outbox_id, reply })
+            .await
+    }
+
+    /// Marks a subscriber outbox attempt as failed.
+    pub async fn mark_subscriber_outbox_failed(
+        &self,
+        outbox_id: i64,
+        error: &str,
+        next_attempt_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        self.rpc(|reply| WriteCommand::MarkSubscriberOutboxFailed {
+            outbox_id,
+            error: error.to_owned(),
+            next_attempt_at,
+            reply,
+        })
+        .await
+    }
+
+    async fn rpc<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T>>) -> WriteCommand,
+    ) -> Result<T> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .send(WriteCommand::RunRollupAndPrune {
-                raw_days,
-                reply: reply_tx,
-            })
+            .send(make(reply_tx))
             .await
             .map_err(|_| UpbeatError::ChannelClosed)?;
         reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
@@ -708,6 +963,167 @@ async fn run_batcher_task(
                             break;
                         }
                     }
+                    WriteCommand::AddIncidentUpdate {
+                        incident_id,
+                        phase,
+                        author,
+                        body,
+                        reply,
+                    } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::AddIncidentUpdate {
+                                incident_id,
+                                phase,
+                                author,
+                                body,
+                                reply,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::UpdateIncidentDetails {
+                        incident_id,
+                        title,
+                        severity,
+                        postmortem,
+                        reply,
+                    } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::UpdateIncidentDetails {
+                                incident_id,
+                                title,
+                                severity,
+                                postmortem,
+                                reply,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::UpsertMaintenance { window, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::UpsertMaintenance { window, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::DeleteMaintenance { id, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::DeleteMaintenance { id, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::CreateSubscriber {
+                        kind,
+                        target,
+                        secret,
+                        monitor_ids,
+                        incident_id,
+                        base_url,
+                        reply,
+                    } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::CreateSubscriber {
+                                kind,
+                                target,
+                                secret,
+                                monitor_ids,
+                                incident_id,
+                                base_url,
+                                reply,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::ConfirmSubscriber {
+                        confirm_token,
+                        reply,
+                    } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::ConfirmSubscriber {
+                                confirm_token,
+                                reply,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::UnsubscribeByToken {
+                        unsubscribe_token,
+                        reply,
+                    } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::UnsubscribeByToken {
+                                unsubscribe_token,
+                                reply,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::DeleteSubscriber { id, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::DeleteSubscriber { id, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::ClaimDueSubscriberOutbox { limit, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::ClaimDueSubscriberOutbox { limit, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::MarkSubscriberOutboxDelivered { outbox_id, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::MarkSubscriberOutboxDelivered { outbox_id, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::MarkSubscriberOutboxFailed {
+                        outbox_id,
+                        error,
+                        next_attempt_at,
+                        reply,
+                    } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::MarkSubscriberOutboxFailed {
+                                outbox_id,
+                                error,
+                                next_attempt_at,
+                                reply,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     WriteCommand::Flush { reply } => {
                         flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
                         if job_tx.send(DbThreadJob::Flush { reply }).is_err() {
@@ -889,6 +1305,86 @@ fn run_db_thread(
                     Ok((rolled, pruned))
                 })();
                 let _ = reply.send(res);
+            }
+            DbThreadJob::AddIncidentUpdate {
+                incident_id,
+                phase,
+                author,
+                body,
+                reply,
+            } => {
+                let _ = reply.send(storage.add_incident_update(incident_id, phase, &author, &body));
+            }
+            DbThreadJob::UpdateIncidentDetails {
+                incident_id,
+                title,
+                severity,
+                postmortem,
+                reply,
+            } => {
+                let _ = reply.send(storage.update_incident_details(
+                    incident_id,
+                    title,
+                    severity,
+                    postmortem,
+                ));
+            }
+            DbThreadJob::UpsertMaintenance { window, reply } => {
+                let _ = reply.send(storage.upsert_maintenance(&window));
+            }
+            DbThreadJob::DeleteMaintenance { id, reply } => {
+                let _ = reply.send(storage.delete_maintenance(&id));
+            }
+            DbThreadJob::CreateSubscriber {
+                kind,
+                target,
+                secret,
+                monitor_ids,
+                incident_id,
+                base_url,
+                reply,
+            } => {
+                let _ = reply.send(storage.create_subscriber(
+                    kind,
+                    &target,
+                    secret,
+                    monitor_ids,
+                    incident_id,
+                    base_url.as_deref(),
+                ));
+            }
+            DbThreadJob::ConfirmSubscriber {
+                confirm_token,
+                reply,
+            } => {
+                let _ = reply.send(storage.confirm_subscriber(&confirm_token));
+            }
+            DbThreadJob::UnsubscribeByToken {
+                unsubscribe_token,
+                reply,
+            } => {
+                let _ = reply.send(storage.unsubscribe_by_token(&unsubscribe_token));
+            }
+            DbThreadJob::DeleteSubscriber { id, reply } => {
+                let _ = reply.send(storage.delete_subscriber(&id));
+            }
+            DbThreadJob::ClaimDueSubscriberOutbox { limit, reply } => {
+                let _ = reply.send(storage.claim_due_subscriber_outbox(limit));
+            }
+            DbThreadJob::MarkSubscriberOutboxDelivered { outbox_id, reply } => {
+                let _ = reply.send(storage.mark_subscriber_outbox_delivered(outbox_id));
+            }
+            DbThreadJob::MarkSubscriberOutboxFailed {
+                outbox_id,
+                error,
+                next_attempt_at,
+                reply,
+            } => {
+                let _ = reply.send(storage.mark_subscriber_outbox_failed(
+                    outbox_id,
+                    &error,
+                    next_attempt_at,
+                ));
             }
             DbThreadJob::Flush { reply } => {
                 let _ = reply.send(Ok(()));
