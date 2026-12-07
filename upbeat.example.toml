@@ -3,6 +3,8 @@
 [daemon]
 db = "upbeat.db"
 region = "eu-central"
+# Optional HTTP/SSE/MCP server bind address:
+listen = "127.0.0.1:8080"
 max_concurrency = 32
 write_batch_size = 50
 write_flush_ms = 500
@@ -12,6 +14,30 @@ connectivity_check_targets = [
   "tcp://1.1.1.1:443",
   "tcp://8.8.8.8:53",
 ]
+
+# Optional scoped bearer tokens for REST API, SSE, and Streamable HTTP /mcp.
+# Omit or leave empty to disable auth on localhost.
+[[daemon.api_tokens]]
+token = "replace-with-readonly-token"
+scope = "read_only"
+
+[[daemon.api_tokens]]
+token = "replace-with-responder-token"
+scope = "responder"
+
+[[daemon.api_tokens]]
+token = "replace-with-admin-token"
+scope = "admin"
+
+# Outbound notification channels backed by the SQLite outbox.
+[[notification_channels]]
+id = "ops-webhook"
+name = "Ops Webhook"
+enabled = true
+type = "webhook"
+url = "https://hooks.example.com/upbeat"
+secret = "replace-with-hmac-secret"
+events = ["incident_opened", "incident_resolved", "cert_expiring", "connectivity_guard_tripped"]
 
 [[monitors]]
 id = "prod-web"
