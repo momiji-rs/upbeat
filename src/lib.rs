@@ -30,6 +30,7 @@
 //! # }
 //! ```
 
+pub mod api;
 pub mod config;
 pub mod error;
 pub mod incident;
@@ -39,6 +40,8 @@ pub mod probe;
 pub mod scheduler;
 pub mod storage;
 pub mod writer;
+
+pub use api::{ApiState, build_router};
 
 pub use config::{ApiTokenConfig, DaemonConfig, UpbeatConfig};
 pub use error::{Result, UpbeatError};
