@@ -32,7 +32,22 @@ cargo build --release
 - **Docker + Litestream (R2/S3 continuous WAL backup)**: See [Dockerfile](Dockerfile), [deploy/docker-compose.yml](deploy/docker-compose.yml), and [deploy/litestream.yml](deploy/litestream.yml).
 - **Hetzner / Linux VPS**: See [deploy/hetzner/upbeat.service](deploy/hetzner/upbeat.service) and [deploy/hetzner/cloud-init.yaml](deploy/hetzner/cloud-init.yaml).
 - **GKE / Kubernetes**: See the single-replica StatefulSet Helm chart in [deploy/helm/upbeat](deploy/helm/upbeat/Chart.yaml).
-- **Cloudflare Workers Edge Watchdog**: See [edge/upbeat-edge](edge/upbeat-edge/scripts/build.ts) (`bun run build && cf deploy --prebuilt`).
+- **Cloudflare Workers Edge Watchdog & Failover Status Page**: See [edge/upbeat-edge](edge/upbeat-edge/scripts/build.ts) (`bun run build && cf deploy --prebuilt`).
+
+## Public Status Page (`[status_page]`)
+
+`upbeat` ships 4 built-in preset templates backed by pre-compiled, offline-ready Tailwind CSS (`assets/status-page/status.css`, zero external CDN requests):
+
+- `editorial`: Minimal single-column layout with Light/Dark toggle & collapsible groups
+- `telemetry`: Obsidian dark SRE console with 24h SVG latency sparklines & inline sidebar
+- `bento`: Warm SaaS Bento layout with tabbed views & slide-over Incident Drawer
+- `matrix`: High-contrast Swiss matrix table with live search & group filtering
+
+### Recommended Hosting Modes
+
+- **Mode A (Standalone / Intranet)**: `upbeat daemon` serves `/`, `/status.css`, `/incidents/{id}`, `/public/v1/status.json`, `/rss.xml`, and `/atom.xml` out of the box with zero external dependencies.
+- **Mode B (Single Binary + Cloudflare Orange Cloud / Tunnel — Recommended for most teams)**: Put your custom domain (e.g. `status.loopwise.com`) behind Cloudflare Proxy (Orange Cloud) or Cloudflare Tunnel. `upbeat` emits CDN-friendly headers (`s-maxage=15, stale-while-revalidate=60, stale-if-error=86400` for JSON/feeds/badges, `immutable` for `/status.css`, and `no-store` for `/public/v1/subscribe`) backed by a 5s in-memory snapshot cache. Add a Cloudflare WAF rate-limiting rule (e.g. 5 req/min per IP) on `POST /public/v1/subscribe`.
+- **Mode C (Decoupled Edge on Cloudflare Workers — Maximum Availability)**: Point `status.loopwise.com` directly to `edge/upbeat-edge` (configured with the same 4 shared templates and `TEMPLATE` binding). `WatchdogSender` pushes full sanitized `PublicStatusSnapshot` state on every heartbeat, so your status page remains live across 300+ POPs even during a full core origin outage, while `CORE_ORIGIN_URL` optionally proxies new subscriptions back to Core.
 
 ## Multi-Website Daemon + API / MCP (`upbeat.toml`)
 

@@ -27,6 +27,26 @@ rollup_interval_secs = 300
 # secret = "replace-with-watchdog-secret"
 # interval_secs = 30
 
+# Public Status Page (serves pre-compiled Tailwind templates with Cloudflare cache headers).
+[status_page]
+enabled = true
+# Preset templates: "editorial" (Minimal Light/Dark), "telemetry" (Dark Ops), "bento" (Warm SaaS), "matrix" (Swiss Grid)
+template = "editorial"
+title = "upbeat Status"
+description = "Real-time service status and incident history"
+# domain = "status.loopwise.com"
+# support_url = "https://support.loopwise.com"
+# custom_html_path = "custom-status.html"
+# public_monitors = ["prod-web", "api-health"]
+# public_groups = ["production"]
+
+# Optional HTTP Email API (Resend or generic JSON email webhook) for double opt-in subscriptions:
+# [status_page.email]
+# provider = "resend"
+# api_url = "https://api.resend.com/emails"
+# api_key = "re_replace_with_api_key"
+# from = "Status <status@loopwise.com>"
+
 # Optional scoped bearer tokens for REST API, SSE, and Streamable HTTP /mcp.
 # Omit or leave empty to disable auth on localhost.
 [[daemon.api_tokens]]
