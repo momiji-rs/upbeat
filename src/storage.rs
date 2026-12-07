@@ -1,10 +1,10 @@
 //! SQLite persistence layer using WAL mode, additive migrations, and transactional batching.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::str::FromStr;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Timelike, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
@@ -13,7 +13,7 @@ use crate::incident::Transition;
 use crate::model::{
     ErrorClass, Event, EventKind, Incident, IncidentNote, IncidentState, MonitorSpec,
     MonitorSummary, MonitorTarget, NotificationChannel, NotificationChannelKind, OutboxItem,
-    OutboxStatus, ProbeResult, ProbeStatus,
+    OutboxStatus, ProbeResult, ProbeStatus, RollupBucket,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -108,6 +108,42 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
 
 CREATE INDEX IF NOT EXISTS idx_outbox_due
     ON notification_outbox(status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS rollups_hourly (
+    monitor_id TEXT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+    bucket_start TEXT NOT NULL,
+    total_checks INTEGER NOT NULL,
+    up_checks INTEGER NOT NULL,
+    degraded_checks INTEGER NOT NULL,
+    down_checks INTEGER NOT NULL,
+    avg_latency_ms REAL NOT NULL,
+    p50_latency_ms INTEGER NOT NULL,
+    p95_latency_ms INTEGER NOT NULL,
+    p99_latency_ms INTEGER NOT NULL,
+    max_latency_ms INTEGER NOT NULL,
+    PRIMARY KEY (monitor_id, bucket_start)
+);
+
+CREATE TABLE IF NOT EXISTS rollups_daily (
+    monitor_id TEXT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+    bucket_start TEXT NOT NULL,
+    total_checks INTEGER NOT NULL,
+    up_checks INTEGER NOT NULL,
+    degraded_checks INTEGER NOT NULL,
+    down_checks INTEGER NOT NULL,
+    avg_latency_ms REAL NOT NULL,
+    p50_latency_ms INTEGER NOT NULL,
+    p95_latency_ms INTEGER NOT NULL,
+    p99_latency_ms INTEGER NOT NULL,
+    max_latency_ms INTEGER NOT NULL,
+    PRIMARY KEY (monitor_id, bucket_start)
+);
+
+CREATE TABLE IF NOT EXISTS push_heartbeats (
+    monitor_id TEXT PRIMARY KEY REFERENCES monitors(id) ON DELETE CASCADE,
+    last_ping_at TEXT NOT NULL,
+    last_payload TEXT
+);
 "#;
 
 /// SQLite-backed store for monitors, checks, incidents, notes, and append-only events.
@@ -131,7 +167,8 @@ impl Storage {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;",
@@ -865,6 +902,315 @@ impl Storage {
         }
         Ok(())
     }
+
+    /// Records a passive push heartbeat matching `token`, updates `push_heartbeats`,
+    /// inserts an `up` check, resolves any active incident, and returns emitted events.
+    pub fn record_push_ping(
+        &mut self,
+        token: &str,
+        payload: Option<&str>,
+    ) -> Result<(String, ProbeResult, Vec<Event>)> {
+        let monitors = self.list_monitors()?;
+        let matched = monitors.into_iter().find(|m| {
+            matches!(&m.target, MonitorTarget::Push { token: t, .. } if t == token)
+        });
+        let Some(spec) = matched else {
+            return Err(UpbeatError::NotFound(
+                "invalid push heartbeat token".to_owned(),
+            ));
+        };
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let result = ProbeResult {
+            monitor_id: spec.id.clone(),
+            region: "push".to_owned(),
+            status: ProbeStatus::Up,
+            latency_ms: 0,
+            http_status: None,
+            error_class: None,
+            error: None,
+            response_headers: None,
+            response_body_snippet: None,
+            tls_expires_in_days: None,
+            checked_at: now,
+        };
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO push_heartbeats (monitor_id, last_ping_at, last_payload)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(monitor_id) DO UPDATE SET
+                 last_ping_at = excluded.last_ping_at,
+                 last_payload = excluded.last_payload",
+            params![spec.id, now_str, payload],
+        )?;
+
+        tx.execute(
+            "INSERT INTO checks (
+                monitor_id, region, status, latency_ms, http_status,
+                error_class, error, tls_expires_in_days, checked_at
+             )
+             VALUES (?1, 'push', 'up', 0, NULL, NULL, NULL, NULL, ?2)",
+            params![spec.id, now_str],
+        )?;
+
+        let mut events = Vec::new();
+        events.push(insert_event(
+            &tx,
+            EventKind::CheckPassed,
+            &spec.id,
+            None,
+            json!({
+                "region": "push",
+                "status": "up",
+                "payload": payload,
+            }),
+            now,
+        )?);
+
+        let active_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM incidents
+                 WHERE monitor_id = ?1 AND state IN ('open', 'acknowledged')
+                 ORDER BY id DESC LIMIT 1",
+                params![spec.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(incident_id) = active_id {
+            let failure_count: i64 = tx.query_row(
+                "SELECT failure_count FROM incidents WHERE id = ?1",
+                params![incident_id],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "UPDATE incidents SET state = 'resolved', resolved_at = ?1 WHERE id = ?2",
+                params![now_str, incident_id],
+            )?;
+            events.push(insert_event(
+                &tx,
+                EventKind::IncidentResolved,
+                &spec.id,
+                Some(incident_id),
+                json!({
+                    "recovered_after_failures": failure_count,
+                    "via": "push_ping",
+                }),
+                now,
+            )?);
+        }
+
+        enqueue_notifications_in_tx(&tx, &events)?;
+        tx.commit()?;
+        Ok((spec.id, result, events))
+    }
+
+    /// Returns the last push heartbeat timestamp for `monitor_id`, if any.
+    pub fn last_push_ping(&self, monitor_id: &str) -> Result<Option<DateTime<Utc>>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT last_ping_at FROM push_heartbeats WHERE monitor_id = ?1",
+                params![monitor_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.as_deref().map(|s| parse_rfc3339(s, 0)).transpose().map_err(UpbeatError::from)
+    }
+
+    /// Aggregates raw checks into `rollups_hourly` and `rollups_daily` with exact p50/p95/p99/max latencies.
+    pub fn compute_rollups(&mut self) -> Result<usize> {
+        let rows: Vec<(String, String, u64, DateTime<Utc>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT monitor_id, status, latency_ms, checked_at FROM checks")?;
+            let mapped = stmt.query_map([], |row| {
+                let monitor_id: String = row.get(0)?;
+                let status: String = row.get(1)?;
+                let lat_raw: i64 = row.get(2)?;
+                let checked_str: String = row.get(3)?;
+                Ok((
+                    monitor_id,
+                    status,
+                    u64::try_from(lat_raw).unwrap_or(0),
+                    parse_rfc3339(&checked_str, 3)?,
+                ))
+            })?;
+            mapped.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut hourly: BTreeMap<(String, String), Vec<(String, u64)>> = BTreeMap::new();
+        let mut daily: BTreeMap<(String, String), Vec<(String, u64)>> = BTreeMap::new();
+
+        for (monitor_id, status, lat, dt) in rows {
+            let hour_key = truncate_hour_rfc3339(dt);
+            let day_key = truncate_day_rfc3339(dt);
+            hourly
+                .entry((monitor_id.clone(), hour_key))
+                .or_default()
+                .push((status.clone(), lat));
+            daily
+                .entry((monitor_id, day_key))
+                .or_default()
+                .push((status, lat));
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut written = 0usize;
+        written += upsert_rollup_table(&tx, "rollups_hourly", hourly)?;
+        written += upsert_rollup_table(&tx, "rollups_daily", daily)?;
+        tx.commit()?;
+        Ok(written)
+    }
+
+    /// Lists aggregated rollup buckets for `monitor_id` ordered newest-first.
+    pub fn list_rollups(
+        &self,
+        monitor_id: &str,
+        daily: bool,
+        limit: usize,
+    ) -> Result<Vec<RollupBucket>> {
+        let table = if daily {
+            "rollups_daily"
+        } else {
+            "rollups_hourly"
+        };
+        let sql = format!(
+            "SELECT monitor_id, bucket_start, total_checks, up_checks, degraded_checks, down_checks,
+                    avg_latency_ms, p50_latency_ms, p95_latency_ms, p99_latency_ms, max_latency_ms
+             FROM {table}
+             WHERE monitor_id = ?1
+             ORDER BY bucket_start DESC
+             LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(90);
+        let rows = stmt.query_map(params![monitor_id, limit_i64], |row| {
+            let bucket_str: String = row.get(1)?;
+            Ok(RollupBucket {
+                monitor_id: row.get(0)?,
+                bucket_start: parse_rfc3339(&bucket_str, 1)?,
+                total_checks: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                up_checks: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                degraded_checks: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                down_checks: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                avg_latency_ms: row.get(6)?,
+                p50_latency_ms: u64::try_from(row.get::<_, i64>(7)?).unwrap_or(0),
+                p95_latency_ms: u64::try_from(row.get::<_, i64>(8)?).unwrap_or(0),
+                p99_latency_ms: u64::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
+                max_latency_ms: u64::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(UpbeatError::from)
+    }
+
+    /// Deletes up to `batch_limit` raw check rows strictly older than `older_than`
+    /// and invokes `PRAGMA incremental_vacuum(100)`.
+    pub fn prune_old_checks(
+        &mut self,
+        older_than: DateTime<Utc>,
+        batch_limit: usize,
+    ) -> Result<usize> {
+        let cutoff = older_than.to_rfc3339();
+        let limit_i64 = i64::try_from(batch_limit.max(1)).unwrap_or(5000);
+        let deleted = self.conn.execute(
+            "DELETE FROM checks WHERE id IN (
+                SELECT id FROM checks WHERE checked_at < ?1 ORDER BY id ASC LIMIT ?2
+             )",
+            params![cutoff, limit_i64],
+        )?;
+        self.conn.execute_batch("PRAGMA incremental_vacuum(100);")?;
+        Ok(deleted)
+    }
+}
+
+fn truncate_hour_rfc3339(dt: DateTime<Utc>) -> String {
+    dt.date_naive()
+        .and_hms_opt(dt.hour(), 0, 0)
+        .map(|naive| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).to_rfc3339())
+        .unwrap_or_else(|| dt.to_rfc3339())
+}
+
+fn truncate_day_rfc3339(dt: DateTime<Utc>) -> String {
+    dt.date_naive()
+        .and_hms_opt(0, 0, 0)
+        .map(|naive| DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc).to_rfc3339())
+        .unwrap_or_else(|| dt.to_rfc3339())
+}
+
+fn upsert_rollup_table(
+    tx: &Transaction<'_>,
+    table: &str,
+    groups: BTreeMap<(String, String), Vec<(String, u64)>>,
+) -> Result<usize> {
+    let sql = format!(
+        "INSERT OR REPLACE INTO {table} (
+            monitor_id, bucket_start, total_checks, up_checks, degraded_checks, down_checks,
+            avg_latency_ms, p50_latency_ms, p95_latency_ms, p99_latency_ms, max_latency_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+    );
+    let mut stmt = tx.prepare(&sql)?;
+    let mut count = 0usize;
+
+    for ((monitor_id, bucket_start), items) in groups {
+        let mut up = 0u64;
+        let mut degraded = 0u64;
+        let mut down = 0u64;
+        let mut sum: u128 = 0;
+        let mut latencies = Vec::with_capacity(items.len());
+
+        for (status, lat) in items {
+            match status.as_str() {
+                "up" => up += 1,
+                "degraded" => degraded += 1,
+                _ => down += 1,
+            }
+            sum += u128::from(lat);
+            latencies.push(lat);
+        }
+
+        let total = up + degraded + down;
+        latencies.sort_unstable();
+        let avg = sum as f64 / total as f64;
+        let p50 = percentile(&latencies, 0.50);
+        let p95 = percentile(&latencies, 0.95);
+        let p99 = percentile(&latencies, 0.99);
+        let max = *latencies.last().unwrap_or(&0);
+
+        stmt.execute(params![
+            monitor_id,
+            bucket_start,
+            i64::try_from(total).unwrap_or(i64::MAX),
+            i64::try_from(up).unwrap_or(i64::MAX),
+            i64::try_from(degraded).unwrap_or(i64::MAX),
+            i64::try_from(down).unwrap_or(i64::MAX),
+            avg,
+            i64::try_from(p50).unwrap_or(i64::MAX),
+            i64::try_from(p95).unwrap_or(i64::MAX),
+            i64::try_from(p99).unwrap_or(i64::MAX),
+            i64::try_from(max).unwrap_or(i64::MAX),
+        ])?;
+        count += 1;
+    }
+
+    Ok(count)
+}
+
+fn percentile(sorted: &[u64], pct: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() as f64 * pct).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[idx]
 }
 
 fn enqueue_notifications_in_tx(tx: &Transaction<'_>, events: &[Event]) -> Result<usize> {

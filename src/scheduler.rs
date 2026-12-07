@@ -6,14 +6,14 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{Duration as ChronoDuration, Utc};
 use tokio::sync::{Mutex, Semaphore, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Result, UpbeatError};
 use crate::incident::{MonitorStateMachine, Transition};
-use crate::model::{Event, MonitorSpec, MonitorTarget, ProbeResult, ProbeStatus};
+use crate::model::{ErrorClass, Event, MonitorSpec, MonitorTarget, ProbeResult, ProbeStatus};
 use crate::probe::Prober;
 use crate::writer::StorageWriter;
 
@@ -333,23 +333,73 @@ async fn execute_and_record(
     runtime: &Arc<SharedRuntime>,
     machine: &mut MonitorStateMachine,
 ) -> Result<ProbeResult> {
-    let permit = runtime
-        .semaphore
-        .acquire()
-        .await
-        .map_err(|_| UpbeatError::ChannelClosed)?;
+    let result = if let MonitorTarget::Push { grace_secs, .. } = &spec.target {
+        if machine.is_incident_open()
+            && runtime.writer.active_incident(&spec.id).await?.is_none()
+        {
+            *machine = MonitorStateMachine::with_thresholds(
+                spec.confirm_failures,
+                spec.confirm_recoveries,
+            );
+        }
 
-    let result = runtime
-        .prober
-        .check_with_region(
-            &spec.id,
-            &runtime.region,
-            &spec.target,
-            Duration::from_millis(spec.timeout_ms),
-            spec.degraded_latency_ms,
-        )
-        .await;
-    drop(permit);
+        let max_age = ChronoDuration::seconds(
+            i64::try_from(spec.interval_secs.saturating_add(*grace_secs)).unwrap_or(i64::MAX),
+        );
+        let overdue = match runtime.writer.last_push_ping(&spec.id).await? {
+            Some(last_ping) => Utc::now() - last_ping > max_age,
+            None => false,
+        };
+
+        if !overdue {
+            return Ok(ProbeResult {
+                monitor_id: spec.id.clone(),
+                region: "push".to_owned(),
+                status: ProbeStatus::Up,
+                latency_ms: 0,
+                http_status: None,
+                error_class: None,
+                error: None,
+                response_headers: None,
+                response_body_snippet: None,
+                tls_expires_in_days: None,
+                checked_at: Utc::now(),
+            });
+        }
+
+        ProbeResult {
+            monitor_id: spec.id.clone(),
+            region: "push".to_owned(),
+            status: ProbeStatus::Down,
+            latency_ms: 0,
+            http_status: None,
+            error_class: Some(ErrorClass::Timeout),
+            error: Some("push heartbeat overdue".to_owned()),
+            response_headers: None,
+            response_body_snippet: None,
+            tls_expires_in_days: None,
+            checked_at: Utc::now(),
+        }
+    } else {
+        let permit = runtime
+            .semaphore
+            .acquire()
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+
+        let probed = runtime
+            .prober
+            .check_with_region(
+                &spec.id,
+                &runtime.region,
+                &spec.target,
+                Duration::from_millis(spec.timeout_ms),
+                spec.degraded_latency_ms,
+            )
+            .await;
+        drop(permit);
+        probed
+    };
 
     let silenced = match runtime.writer.silenced_until(&spec.id).await? {
         Some(until) => Utc::now() < until,

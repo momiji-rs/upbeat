@@ -60,6 +60,22 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_watchdog_interval() -> u64 {
+    30
+}
+
+const fn default_raw_days() -> u32 {
+    14
+}
+
+const fn default_rollup_interval() -> u64 {
+    300
+}
+
+const fn default_push_grace() -> u64 {
+    60
+}
+
 /// Scoped API token entry configured for the HTTP/MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ApiTokenConfig {
@@ -67,6 +83,39 @@ pub struct ApiTokenConfig {
     pub token: String,
     /// Assigned permission scope.
     pub scope: ApiScope,
+}
+
+/// Dead-Man's-Switch watchdog configuration for cross-cloud monitoring (e.g. Cloudflare Workers).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WatchdogConfig {
+    /// Base URL of the external watchdog service (e.g. `https://upbeat-edge.example.workers.dev`).
+    pub url: String,
+    /// Shared secret used for Bearer auth and HMAC signing of heartbeat snapshots.
+    pub secret: String,
+    /// Heartbeat interval in seconds (default 30s).
+    #[serde(default = "default_watchdog_interval")]
+    pub interval_secs: u64,
+}
+
+/// Raw check retention and rollup aggregation schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct RetentionConfig {
+    /// Number of days to retain raw per-check rows before pruning (default 14).
+    #[serde(default = "default_raw_days")]
+    pub raw_days: u32,
+    /// Interval in seconds between background rollup and pruning runs (default 300s).
+    #[serde(default = "default_rollup_interval")]
+    pub rollup_interval_secs: u64,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            raw_days: default_raw_days(),
+            rollup_interval_secs: default_rollup_interval(),
+        }
+    }
 }
 
 /// Daemon-wide runtime configuration.
@@ -97,6 +146,12 @@ pub struct DaemonConfig {
     /// Baseline endpoints probed when opening an incident to detect local network loss.
     #[serde(default)]
     pub connectivity_check_targets: Vec<String>,
+    /// Optional external Dead-Man's-Switch watchdog configuration.
+    #[serde(default)]
+    pub watchdog: Option<WatchdogConfig>,
+    /// Raw check retention and rollup settings.
+    #[serde(default)]
+    pub retention: RetentionConfig,
 }
 
 impl Default for DaemonConfig {
@@ -110,6 +165,8 @@ impl Default for DaemonConfig {
             write_batch_size: default_write_batch_size(),
             write_flush_ms: default_write_flush_ms(),
             connectivity_check_targets: Vec::new(),
+            watchdog: None,
+            retention: RetentionConfig::default(),
         }
     }
 }
@@ -172,6 +229,10 @@ struct MonitorEntry {
     #[serde(default)]
     tcp: Option<String>,
     #[serde(default)]
+    push_token: Option<String>,
+    #[serde(default)]
+    grace_secs: Option<u64>,
+    #[serde(default)]
     method: HttpMethod,
     #[serde(default)]
     headers: BTreeMap<String, String>,
@@ -217,6 +278,8 @@ impl UpbeatConfig {
         daemon.max_concurrency = daemon.max_concurrency.max(1);
         daemon.write_batch_size = daemon.write_batch_size.max(1);
         daemon.write_flush_ms = daemon.write_flush_ms.max(10);
+        daemon.retention.raw_days = daemon.retention.raw_days.max(1);
+        daemon.retention.rollup_interval_secs = daemon.retention.rollup_interval_secs.max(1);
         if daemon.region.trim().is_empty() {
             daemon.region = default_region();
         }
@@ -231,6 +294,15 @@ impl UpbeatConfig {
                     "daemon.api_tokens entries cannot have an empty `token`".to_owned(),
                 ));
             }
+        }
+        if let Some(ref mut wd) = daemon.watchdog {
+            wd.url = wd.url.trim().trim_end_matches('/').to_owned();
+            if wd.url.is_empty() || wd.secret.trim().is_empty() {
+                return Err(UpbeatError::Config(
+                    "daemon.watchdog requires non-empty `url` and `secret`".to_owned(),
+                ));
+            }
+            wd.interval_secs = wd.interval_secs.max(5);
         }
         let _ = daemon.parsed_connectivity_targets()?;
 
@@ -250,8 +322,8 @@ impl UpbeatConfig {
                 )));
             }
 
-            let target = match (entry.url, entry.tcp) {
-                (Some(url), None) => {
+            let target = match (entry.url, entry.tcp, entry.push_token) {
+                (Some(url), None, None) => {
                     let (min_status, max_status) = match entry.expected_status {
                         Some(exact) => (exact, exact),
                         None => (entry.expected_status_min, entry.expected_status_max),
@@ -275,14 +347,14 @@ impl UpbeatConfig {
                             body_not_contains: entry.body_not_contains,
                             tls_warn_days: entry.tls_warn_days,
                         },
-                        MonitorTarget::Tcp { .. } => {
+                        MonitorTarget::Tcp { .. } | MonitorTarget::Push { .. } => {
                             return Err(UpbeatError::Config(format!(
-                                "monitor `{id}` specified `url` with tcp:// scheme"
+                                "monitor `{id}` specified `url` with non-HTTP scheme"
                             )));
                         }
                     }
                 }
-                (None, Some(tcp)) => {
+                (None, Some(tcp), None) => {
                     let normalized = if tcp.trim().starts_with("tcp://") {
                         tcp
                     } else {
@@ -290,14 +362,26 @@ impl UpbeatConfig {
                     };
                     MonitorTarget::parse(&normalized, 200)?
                 }
-                (Some(_), Some(_)) => {
+                (None, None, Some(token)) => {
+                    let clean = token.trim().to_owned();
+                    if clean.is_empty() {
+                        return Err(UpbeatError::Config(format!(
+                            "monitor `{id}` has empty `push_token`"
+                        )));
+                    }
+                    MonitorTarget::Push {
+                        token: clean,
+                        grace_secs: entry.grace_secs.unwrap_or_else(default_push_grace),
+                    }
+                }
+                (None, None, None) => {
                     return Err(UpbeatError::Config(format!(
-                        "monitor `{id}` cannot specify both `url` and `tcp`"
+                        "monitor `{id}` must specify `url`, `tcp`, or `push_token`"
                     )));
                 }
-                (None, None) => {
+                _ => {
                     return Err(UpbeatError::Config(format!(
-                        "monitor `{id}` must specify either `url` or `tcp`"
+                        "monitor `{id}` must specify only one of `url`, `tcp`, or `push_token`"
                     )));
                 }
             };

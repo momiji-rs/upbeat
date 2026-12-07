@@ -83,6 +83,10 @@ const fn default_confirm_recoveries() -> u32 {
     1
 }
 
+const fn default_push_grace() -> u64 {
+    60
+}
+
 /// Target endpoint to probe.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -125,6 +129,14 @@ pub enum MonitorTarget {
         host: String,
         /// Target TCP port.
         port: u16,
+    },
+    /// Passive push / heartbeat monitor expecting periodic pings on `/api/v1/push/{token}`.
+    Push {
+        /// Secret push token identifying this monitor.
+        token: String,
+        /// Extra grace period in seconds beyond `interval_secs` before marking overdue.
+        #[serde(default = "default_push_grace")]
+        grace_secs: u64,
     },
 }
 
@@ -176,8 +188,21 @@ impl MonitorTarget {
             });
         }
 
+        if let Some(token) = trimmed.strip_prefix("push://") {
+            let clean = token.trim();
+            if clean.is_empty() {
+                return Err(UpbeatError::InvalidTarget(
+                    "push token cannot be empty".into(),
+                ));
+            }
+            return Ok(Self::Push {
+                token: clean.to_owned(),
+                grace_secs: default_push_grace(),
+            });
+        }
+
         Err(UpbeatError::InvalidTarget(format!(
-            "unsupported scheme in `{raw}` (expected http://, https://, or tcp://)"
+            "unsupported scheme in `{raw}` (expected http://, https://, tcp://, or push://)"
         )))
     }
 
@@ -186,7 +211,7 @@ impl MonitorTarget {
     pub const fn tls_warn_days(&self) -> Option<u32> {
         match self {
             Self::Http { tls_warn_days, .. } => *tls_warn_days,
-            Self::Tcp { .. } => None,
+            Self::Tcp { .. } | Self::Push { .. } => None,
         }
     }
 }
@@ -230,6 +255,7 @@ impl fmt::Display for MonitorTarget {
                     write!(f, "tcp://{host}:{port}")
                 }
             }
+            Self::Push { token, .. } => write!(f, "push://{token}"),
         }
     }
 }
@@ -729,6 +755,33 @@ pub struct MonitorSummary {
     pub latest_checked_at: Option<DateTime<Utc>>,
     /// Active (`open` or `acknowledged`) incident ID, if any.
     pub active_incident_id: Option<i64>,
+}
+
+/// Aggregated hourly or daily rollup bucket for long-term uptime and latency history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RollupBucket {
+    /// Monitor identifier.
+    pub monitor_id: String,
+    /// UTC start timestamp of the hour or day bucket.
+    pub bucket_start: DateTime<Utc>,
+    /// Total checks aggregated into this bucket.
+    pub total_checks: u64,
+    /// Number of `up` checks.
+    pub up_checks: u64,
+    /// Number of `degraded` checks.
+    pub degraded_checks: u64,
+    /// Number of `down` checks.
+    pub down_checks: u64,
+    /// Mean latency in milliseconds.
+    pub avg_latency_ms: f64,
+    /// 50th percentile latency in milliseconds.
+    pub p50_latency_ms: u64,
+    /// 95th percentile latency in milliseconds.
+    pub p95_latency_ms: u64,
+    /// 99th percentile latency in milliseconds.
+    pub p99_latency_ms: u64,
+    /// Maximum latency in milliseconds.
+    pub max_latency_ms: u64,
 }
 
 /// Permission level assigned to an API bearer token.

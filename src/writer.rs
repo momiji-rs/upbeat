@@ -3,7 +3,7 @@
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::MissedTickBehavior;
 
@@ -86,6 +86,19 @@ enum WriteCommand {
         next_attempt_at: Option<DateTime<Utc>>,
         reply: oneshot::Sender<Result<()>>,
     },
+    RecordPushPing {
+        token: String,
+        payload: Option<String>,
+        reply: oneshot::Sender<Result<(String, ProbeResult, Vec<Event>)>>,
+    },
+    LastPushPing {
+        monitor_id: String,
+        reply: oneshot::Sender<Result<Option<DateTime<Utc>>>>,
+    },
+    RunRollupAndPrune {
+        raw_days: u32,
+        reply: oneshot::Sender<Result<(usize, usize)>>,
+    },
     Flush {
         reply: oneshot::Sender<Result<()>>,
     },
@@ -160,6 +173,19 @@ enum DbThreadJob {
         error: String,
         next_attempt_at: Option<DateTime<Utc>>,
         reply: oneshot::Sender<Result<()>>,
+    },
+    RecordPushPing {
+        token: String,
+        payload: Option<String>,
+        reply: oneshot::Sender<Result<(String, ProbeResult, Vec<Event>)>>,
+    },
+    LastPushPing {
+        monitor_id: String,
+        reply: oneshot::Sender<Result<Option<DateTime<Utc>>>>,
+    },
+    RunRollupAndPrune {
+        raw_days: u32,
+        reply: oneshot::Sender<Result<(usize, usize)>>,
     },
     Flush {
         reply: oneshot::Sender<Result<()>>,
@@ -428,6 +454,50 @@ impl StorageWriter {
         reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
     }
 
+    /// Records a passive push heartbeat ping through the single-writer thread.
+    pub async fn record_push_ping(
+        &self,
+        token: &str,
+        payload: Option<String>,
+    ) -> Result<(String, ProbeResult, Vec<Event>)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::RecordPushPing {
+                token: token.to_owned(),
+                payload,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
+    /// Queries the last push heartbeat timestamp for `monitor_id`.
+    pub async fn last_push_ping(&self, monitor_id: &str) -> Result<Option<DateTime<Utc>>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::LastPushPing {
+                monitor_id: monitor_id.to_owned(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
+    /// Computes hourly/daily rollups and prunes raw checks older than `raw_days`.
+    pub async fn run_rollup_and_prune(&self, raw_days: u32) -> Result<(usize, usize)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::RunRollupAndPrune {
+                raw_days,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
     /// Flushes any pending batched checks to SQLite.
     pub async fn flush(&self) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -603,6 +673,41 @@ async fn run_batcher_task(
                             break;
                         }
                     }
+                    WriteCommand::RecordPushPing {
+                        token,
+                        payload,
+                        reply,
+                    } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::RecordPushPing {
+                                token,
+                                payload,
+                                reply,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::LastPushPing { monitor_id, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::LastPushPing { monitor_id, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::RunRollupAndPrune { raw_days, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::RunRollupAndPrune { raw_days, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     WriteCommand::Flush { reply } => {
                         flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
                         if job_tx.send(DbThreadJob::Flush { reply }).is_err() {
@@ -759,6 +864,31 @@ fn run_db_thread(
                 reply,
             } => {
                 let _ = reply.send(storage.mark_outbox_failed(outbox_id, &error, next_attempt_at));
+            }
+            DbThreadJob::RecordPushPing {
+                token,
+                payload,
+                reply,
+            } => {
+                let res = storage.record_push_ping(&token, payload.as_deref());
+                if let Ok((_, _, ref events)) = res {
+                    for ev in events {
+                        let _ = event_tx.send(ev.clone());
+                    }
+                }
+                let _ = reply.send(res);
+            }
+            DbThreadJob::LastPushPing { monitor_id, reply } => {
+                let _ = reply.send(storage.last_push_ping(&monitor_id));
+            }
+            DbThreadJob::RunRollupAndPrune { raw_days, reply } => {
+                let res = (|| -> Result<(usize, usize)> {
+                    let rolled = storage.compute_rollups()?;
+                    let cutoff = Utc::now() - ChronoDuration::days(i64::from(raw_days.max(1)));
+                    let pruned = storage.prune_old_checks(cutoff, 5000)?;
+                    Ok((rolled, pruned))
+                })();
+                let _ = reply.send(res);
             }
             DbThreadJob::Flush { reply } => {
                 let _ = reply.send(Ok(()));

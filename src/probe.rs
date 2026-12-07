@@ -110,6 +110,19 @@ impl Prober {
                 )
                 .await
             }
+            MonitorTarget::Push { .. } => ProbeResult {
+                monitor_id: monitor_id.to_owned(),
+                region: "push".to_owned(),
+                status: ProbeStatus::Up,
+                latency_ms: 0,
+                http_status: None,
+                error_class: None,
+                error: None,
+                response_headers: None,
+                response_body_snippet: None,
+                tls_expires_in_days: None,
+                checked_at: Utc::now(),
+            },
         }
     }
 

@@ -43,14 +43,14 @@ pub mod storage;
 pub mod writer;
 
 pub use api::{ApiState, build_router};
-pub use config::{ApiTokenConfig, DaemonConfig, UpbeatConfig};
+pub use config::{ApiTokenConfig, DaemonConfig, RetentionConfig, UpbeatConfig, WatchdogConfig};
 pub use error::{Result, UpbeatError};
 pub use incident::{MonitorStateMachine, Transition};
 pub use mcp::{McpBackend, run_stdio};
 pub use model::{
     ApiScope, ErrorClass, Event, EventKind, HttpMethod, Incident, IncidentNote, IncidentState,
     MonitorSpec, MonitorSummary, MonitorTarget, NotificationChannel, NotificationChannelKind,
-    OutboxItem, OutboxStatus, ProbeResult, ProbeStatus, default_notification_events,
+    OutboxItem, OutboxStatus, ProbeResult, ProbeStatus, RollupBucket, default_notification_events,
 };
 pub use notify::{Notifier, NotifierWorker, sign_webhook_payload};
 pub use probe::Prober;
