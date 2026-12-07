@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -6,11 +6,15 @@ use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
 use clap::{Parser, Subcommand};
+use tokio::io::BufReader;
+use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
 use upbeat::{
-    Event, HttpMethod, MonitorSpec, MonitorStateMachine, MonitorTarget, ProbeStatus, Prober,
-    Result, Scheduler, SchedulerConfig, Storage, StorageWriter, UpbeatConfig,
+    ApiState, Event, HttpMethod, McpBackend, MonitorSpec, MonitorStateMachine, MonitorTarget,
+    Notifier, NotifierWorker, ProbeStatus, Prober, Result, Scheduler, SchedulerConfig, Storage,
+    StorageWriter, UpbeatConfig, UpbeatError, build_router, run_stdio,
 };
 
 #[derive(Debug, Parser)]
@@ -76,11 +80,26 @@ enum Command {
         #[arg(long, default_value = "upbeat.db")]
         db: PathBuf,
     },
-    /// Run the multi-website scheduler daemon from a declarative TOML configuration file.
+    /// Run the multi-website scheduler daemon (and optional HTTP/SSE/MCP server) from TOML config.
     Daemon {
         /// Path to the TOML configuration file.
         #[arg(long, default_value = "upbeat.toml")]
         config: PathBuf,
+        /// Optional HTTP/SSE/MCP listen address overriding `daemon.listen` (e.g. 127.0.0.1:8080).
+        #[arg(long)]
+        listen: Option<String>,
+    },
+    /// Run a JSON-RPC 2.0 MCP server over stdio (backed by local SQLite or a remote daemon).
+    Mcp {
+        /// Path to the local SQLite database file (when `--endpoint` is not set).
+        #[arg(long, default_value = "upbeat.db")]
+        db: PathBuf,
+        /// Optional remote `upbeat daemon` base URL (e.g. http://127.0.0.1:8080).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional bearer API token for `--endpoint`.
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Validate a TOML configuration file and print parsed monitors.
     ConfigCheck {
@@ -135,17 +154,26 @@ enum Command {
         #[arg(long, default_value = "upbeat.db")]
         db: PathBuf,
     },
-    /// Read append-only events strictly after a sequence cursor.
+    /// Read (or follow) append-only events strictly after a sequence cursor.
     Events {
-        /// Path to the SQLite database file.
+        /// Path to the SQLite database file (when `--endpoint` is not set).
         #[arg(long, default_value = "upbeat.db")]
         db: PathBuf,
         /// Return events with seq_id > since.
         #[arg(long, default_value_t = 0)]
         since: i64,
-        /// Maximum number of events to return.
+        /// Maximum number of events to return for non-streaming reads.
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Optional remote `upbeat daemon` base URL (e.g. http://127.0.0.1:8080).
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Optional bearer API token for `--endpoint`.
+        #[arg(long)]
+        token: Option<String>,
+        /// Keep streaming new events until interrupted.
+        #[arg(long)]
+        follow: bool,
     },
 }
 
@@ -304,7 +332,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Daemon { config } => {
+        Command::Daemon { config, listen } => {
             let cfg = UpbeatConfig::from_file(&config)?;
             let connectivity_targets = cfg.daemon.parsed_connectivity_targets()?;
 
@@ -314,10 +342,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 cfg.daemon.write_batch_size,
                 cfg.daemon.write_flush_ms,
             );
+            for ch in cfg.notification_channels {
+                writer.upsert_notification_channel(ch).await?;
+            }
+
             let prober = Prober::new()?;
             let handle = Scheduler::spawn(
                 prober,
-                writer,
+                writer.clone(),
                 SchedulerConfig {
                     region: cfg.daemon.region.clone(),
                     max_concurrency: cfg.daemon.max_concurrency,
@@ -325,6 +357,39 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     connectivity_check_targets: connectivity_targets,
                 },
             );
+
+            let shutdown_token = CancellationToken::new();
+            let notifier = Notifier::new()?;
+            let notify_worker = NotifierWorker::spawn(
+                notifier,
+                writer.clone(),
+                Duration::from_secs(1),
+                5,
+                shutdown_token.clone(),
+            );
+
+            let listen_addr = listen.or(cfg.daemon.listen);
+            let http_server = if let Some(ref addr) = listen_addr {
+                let tokens: HashMap<String, upbeat::ApiScope> = cfg
+                    .daemon
+                    .api_tokens
+                    .into_iter()
+                    .map(|t| (t.token, t.scope))
+                    .collect();
+                let state = ApiState::new(cfg.daemon.db.clone(), writer, handle.clone(), tokens);
+                let router = build_router(state);
+                let listener = TcpListener::bind(addr).await?;
+                let http_token = shutdown_token.clone();
+                Some(tokio::spawn(async move {
+                    let _ = axum::serve(listener, router)
+                        .with_graceful_shutdown(async move {
+                            http_token.cancelled().await;
+                        })
+                        .await;
+                }))
+            } else {
+                None
+            };
 
             let mut rx = handle.subscribe_events();
             let total = cfg.monitors.len();
@@ -334,10 +399,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
             if !json {
                 eprintln!(
-                    "upbeat daemon running ({total} monitor(s), region={}, max_concurrency={}, db={})",
+                    "upbeat daemon running ({total} monitor(s), region={}, max_concurrency={}, db={}, listen={})",
                     cfg.daemon.region,
                     cfg.daemon.max_concurrency,
-                    cfg.daemon.db.display()
+                    cfg.daemon.db.display(),
+                    listen_addr.as_deref().unwrap_or("disabled")
                 );
             }
 
@@ -359,7 +425,34 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
 
+            shutdown_token.cancel();
+            let _ = notify_worker.await;
+            if let Some(srv) = http_server {
+                let _ = srv.await;
+            }
             handle.shutdown().await?;
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Command::Mcp {
+            db,
+            endpoint,
+            token,
+        } => {
+            let backend = match endpoint {
+                Some(url) => McpBackend::remote(url, token)?,
+                None => McpBackend::Local {
+                    db_path: db,
+                    writer: None,
+                    scheduler: None,
+                },
+            };
+            run_stdio(
+                backend,
+                BufReader::new(tokio::io::stdin()),
+                tokio::io::stdout(),
+            )
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
 
@@ -372,15 +465,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         "valid": true,
                         "db": cfg.daemon.db,
                         "region": cfg.daemon.region,
+                        "listen": cfg.daemon.listen,
                         "max_concurrency": cfg.daemon.max_concurrency,
                         "monitor_count": cfg.monitors.len(),
+                        "notification_channel_count": cfg.notification_channels.len(),
                         "monitors": cfg.monitors,
                     }))?
                 );
             } else {
                 println!(
-                    "config OK: {} monitor(s), region={}, db={}",
+                    "config OK: {} monitor(s), {} notification channel(s), region={}, db={}",
                     cfg.monitors.len(),
+                    cfg.notification_channels.len(),
                     cfg.daemon.region,
                     cfg.daemon.db.display()
                 );
@@ -511,23 +607,122 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Command::Events { db, since, limit } => {
-            let store = Storage::open(&db)?;
-            let events = store.list_events_since(since, limit)?;
-            if json {
-                for event in events {
-                    println!("{}", serde_json::to_string(&event)?);
-                }
-            } else if events.is_empty() {
-                println!("no events after seq_id {since}");
+        Command::Events {
+            db,
+            since,
+            limit,
+            endpoint,
+            token,
+            follow,
+        } => {
+            if let Some(base) = endpoint {
+                run_remote_events(&base, token.as_deref(), since, limit, follow, json).await?;
             } else {
-                for event in events {
-                    print_event(&event, false)?;
+                let mut cursor = since;
+                let store = Storage::open(&db)?;
+                let events = store.list_events_since(cursor, limit)?;
+                if events.is_empty() && !json && !follow {
+                    println!("no events after seq_id {cursor}");
+                } else {
+                    for event in events {
+                        cursor = event.seq_id;
+                        print_event(&event, json)?;
+                    }
+                }
+                if follow {
+                    loop {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                                let batch = store.list_events_since(cursor, limit)?;
+                                for event in batch {
+                                    cursor = event.seq_id;
+                                    print_event(&event, json)?;
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+async fn run_remote_events(
+    base: &str,
+    token: Option<&str>,
+    since: i64,
+    limit: usize,
+    follow: bool,
+    json: bool,
+) -> Result<()> {
+    let base = base.trim_end_matches('/');
+    let client = reqwest::Client::new();
+
+    if !follow {
+        let mut req = client.get(format!("{base}/api/v1/events?since={since}&limit={limit}"));
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(UpbeatError::Io(std::io::Error::other(format!(
+                "remote events API returned HTTP {}",
+                resp.status().as_u16()
+            ))));
+        }
+        let bytes = resp.bytes().await?;
+        let events: Vec<Event> = serde_json::from_slice(&bytes)?;
+        if events.is_empty() && !json {
+            println!("no events after seq_id {since}");
+        } else {
+            for ev in events {
+                print_event(&ev, json)?;
+            }
+        }
+        return Ok(());
+    }
+
+    let mut req = client
+        .get(format!("{base}/api/v1/events/stream?since={since}"))
+        .header("Accept", "text/event-stream");
+    if let Some(tok) = token {
+        req = req.bearer_auth(tok);
+    }
+    let mut resp = req.send().await?;
+    if !resp.status().is_success() {
+        return Err(UpbeatError::Io(std::io::Error::other(format!(
+            "remote SSE stream returned HTTP {}",
+            resp.status().as_u16()
+        ))));
+    }
+
+    let mut buffer = String::new();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            chunk = resp.chunk() => match chunk? {
+                Some(bytes) => {
+                    buffer.push_str(&String::from_utf8_lossy(&bytes));
+                    while let Some(pos) = buffer.find('\n') {
+                        let line = buffer[..pos].trim_end_matches('\r').to_owned();
+                        buffer.drain(..=pos);
+                        if let Some(data) = line.strip_prefix("data:") {
+                            let payload = data.trim();
+                            if !payload.is_empty()
+                                && let Ok(ev) = serde_json::from_str::<Event>(payload)
+                            {
+                                print_event(&ev, json)?;
+                            }
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    Ok(())
 }
 
 fn print_event(event: &Event, json: bool) -> Result<()> {

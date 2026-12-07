@@ -1,12 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use chrono::Utc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use upbeat::{ErrorClass, MonitorSpec, MonitorTarget, ProbeResult, ProbeStatus, Storage, Transition};
+use upbeat::{
+    ApiScope, ApiState, ErrorClass, MonitorSpec, MonitorTarget, ProbeResult, ProbeStatus, Prober,
+    Scheduler, SchedulerConfig, Storage, StorageWriter, Transition, build_router,
+};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_upbeat")
@@ -273,4 +277,116 @@ fn cli_db_workflow_monitors_silence_incidents_ack_note_and_events() {
         let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
         assert!(parsed["seq_id"].is_i64());
     }
+}
+
+#[test]
+fn cli_mcp_stdio_initialize_and_tools_list() {
+    let temp_db = TempDb::new("mcp_stdio");
+    let db = temp_db.str_path();
+    let _ = Storage::open(&temp_db.path).unwrap();
+
+    let mut child = Command::new(bin())
+        .args(["mcp", "--db", db])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#
+        )
+        .unwrap();
+    }
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "upbeat");
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 8);
+}
+
+#[tokio::test]
+async fn cli_events_remote_endpoint_reads_events() {
+    let temp_db = TempDb::new("remote_events");
+    {
+        let mut store = Storage::open(&temp_db.path).unwrap();
+        let spec = MonitorSpec {
+            id: "r1".to_owned(),
+            name: "Remote".to_owned(),
+            group: None,
+            tags: BTreeSet::new(),
+            target: MonitorTarget::parse("https://example.com", 200).unwrap(),
+            interval_secs: 60,
+            retry_interval_secs: None,
+            timeout_ms: 1000,
+            degraded_latency_ms: None,
+            confirm_failures: 1,
+            confirm_recoveries: 1,
+            paused: false,
+        };
+        store.upsert_monitor(&spec).unwrap();
+        let res = ProbeResult {
+            monitor_id: "r1".to_owned(),
+            region: "local".to_owned(),
+            status: ProbeStatus::Up,
+            latency_ms: 5,
+            http_status: Some(200),
+            error_class: None,
+            error: None,
+            response_headers: None,
+            response_body_snippet: None,
+            tls_expires_in_days: None,
+            checked_at: Utc::now(),
+        };
+        store.record_check(&res, &Transition::None).unwrap();
+    }
+
+    let store = Storage::open(&temp_db.path).unwrap();
+    let writer = StorageWriter::spawn(store, 1, 20);
+    let prober = Prober::new().unwrap();
+    let scheduler = Scheduler::spawn(prober, writer.clone(), SchedulerConfig::default());
+    let state = ApiState::new(
+        temp_db.path.clone(),
+        writer,
+        scheduler.clone(),
+        HashMap::from([("tok".to_owned(), ApiScope::ReadOnly)]),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        axum::serve(listener, build_router(state)).await.unwrap();
+    });
+
+    let endpoint = format!("http://{addr}");
+    let out = run_cli_async(&[
+        "--json",
+        "events",
+        "--endpoint",
+        &endpoint,
+        "--token",
+        "tok",
+        "--since",
+        "0",
+    ])
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    let line = String::from_utf8(out.stdout).unwrap();
+    let ev: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(ev["kind"], "check_passed");
+
+    srv.abort();
+    scheduler.shutdown().await.unwrap();
 }
