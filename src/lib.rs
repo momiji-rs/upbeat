@@ -34,6 +34,7 @@ pub mod api;
 pub mod config;
 pub mod error;
 pub mod incident;
+pub mod mcp;
 pub mod model;
 pub mod notify;
 pub mod probe;
@@ -42,10 +43,10 @@ pub mod storage;
 pub mod writer;
 
 pub use api::{ApiState, build_router};
-
 pub use config::{ApiTokenConfig, DaemonConfig, UpbeatConfig};
 pub use error::{Result, UpbeatError};
 pub use incident::{MonitorStateMachine, Transition};
+pub use mcp::{McpBackend, run_stdio};
 pub use model::{
     ApiScope, ErrorClass, Event, EventKind, HttpMethod, Incident, IncidentNote, IncidentState,
     MonitorSpec, MonitorSummary, MonitorTarget, NotificationChannel, NotificationChannelKind,

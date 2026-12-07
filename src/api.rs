@@ -20,6 +20,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::error::UpbeatError;
+use crate::mcp::McpBackend;
 use crate::model::{
     ApiScope, Event, Incident, IncidentNote, MonitorSpec, MonitorSummary, NotificationChannel,
     ProbeResult, ProbeStatus,
@@ -86,6 +87,7 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/v1/incidents/{id}/notes", post(add_incident_note))
         .route("/api/v1/events", get(list_events))
         .route("/api/v1/events/stream", get(stream_events))
+        .route("/mcp", post(handle_mcp))
         .with_state(state)
 }
 
@@ -644,6 +646,23 @@ fn to_sse_event(ev: &Event) -> std::result::Result<SseEvent, axum::Error> {
         .id(ev.seq_id.to_string())
         .event(ev.kind.as_str())
         .json_data(ev)
+}
+
+async fn handle_mcp(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Json(req): Json<serde_json::Value>,
+) -> std::result::Result<Response, ApiError> {
+    let scope = authorize(&state, &headers, ApiScope::ReadOnly)?;
+    let backend = McpBackend::Local {
+        db_path: state.db_path,
+        writer: Some(state.writer),
+        scheduler: Some(state.scheduler),
+    };
+    match backend.handle_jsonrpc(req, scope).await {
+        Some(resp) => Ok((StatusCode::OK, Json(resp)).into_response()),
+        None => Ok(StatusCode::ACCEPTED.into_response()),
+    }
 }
 
 fn normalize_monitor_spec(spec: &mut MonitorSpec) -> std::result::Result<(), ApiError> {
