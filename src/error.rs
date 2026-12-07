@@ -9,6 +9,10 @@ pub enum UpbeatError {
     #[error("invalid monitor target: {0}")]
     InvalidTarget(String),
 
+    /// Configuration file parsing or validation error.
+    #[error("invalid configuration: {0}")]
+    Config(String),
+
     /// HTTP client or request construction failure.
     #[error("http error: {0}")]
     Http(#[from] reqwest::Error),
@@ -28,6 +32,10 @@ pub enum UpbeatError {
     /// Requested resource was not found or cannot transition in its current state.
     #[error("not found: {0}")]
     NotFound(String),
+
+    /// Internal background task channel closed unexpectedly.
+    #[error("background channel closed")]
+    ChannelClosed,
 }
 
 /// Convenience `Result` alias using [`UpbeatError`].

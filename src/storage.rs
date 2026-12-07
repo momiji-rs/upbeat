@@ -1,5 +1,6 @@
-//! SQLite persistence layer using WAL mode and transactional check/incident/event writes.
+//! SQLite persistence layer using WAL mode, additive migrations, and transactional batching.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -10,27 +11,38 @@ use serde_json::json;
 use crate::error::{Result, UpbeatError};
 use crate::incident::Transition;
 use crate::model::{
-    Event, EventKind, Incident, IncidentState, MonitorSpec, ProbeResult, ProbeStatus,
+    ErrorClass, Event, EventKind, Incident, IncidentNote, IncidentState, MonitorSpec,
+    MonitorTarget, ProbeResult, ProbeStatus,
 };
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS monitors (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    group_name TEXT,
+    tags_json TEXT NOT NULL DEFAULT '[]',
     target_json TEXT NOT NULL,
     interval_secs INTEGER NOT NULL,
+    retry_interval_secs INTEGER,
     timeout_ms INTEGER NOT NULL,
+    degraded_latency_ms INTEGER,
     confirm_failures INTEGER NOT NULL,
+    confirm_recoveries INTEGER NOT NULL DEFAULT 1,
+    paused INTEGER NOT NULL DEFAULT 0,
+    silenced_until TEXT,
     created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS checks (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     monitor_id TEXT NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
+    region TEXT NOT NULL DEFAULT 'local',
     status TEXT NOT NULL,
     latency_ms INTEGER NOT NULL,
     http_status INTEGER,
+    error_class TEXT,
     error TEXT,
+    tls_expires_in_days INTEGER,
     checked_at TEXT NOT NULL
 );
 
@@ -44,11 +56,24 @@ CREATE TABLE IF NOT EXISTS incidents (
     opened_at TEXT NOT NULL,
     resolved_at TEXT,
     failure_count INTEGER NOT NULL,
-    last_error TEXT
+    error_class TEXT,
+    last_error TEXT,
+    diagnostics_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_incidents_monitor_state
     ON incidents(monitor_id, state);
+
+CREATE TABLE IF NOT EXISTS incident_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+    author TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_incident_notes_incident
+    ON incident_notes(incident_id, id ASC);
 
 CREATE TABLE IF NOT EXISTS events (
     seq_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,7 +85,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 "#;
 
-/// SQLite-backed store for monitors, checks, incidents, and append-only events.
+/// SQLite-backed store for monitors, checks, incidents, notes, and append-only events.
 #[derive(Debug)]
 pub struct Storage {
     conn: Connection,
@@ -87,39 +112,125 @@ impl Storage {
              PRAGMA foreign_keys = ON;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_v02_columns(&conn)?;
         Ok(Self { conn })
     }
 
-    /// Inserts or updates a monitor specification.
+    /// Inserts or updates a monitor specification while preserving any active `silenced_until` window.
     pub fn upsert_monitor(&self, spec: &MonitorSpec) -> Result<()> {
         let target_json = serde_json::to_string(&spec.target)?;
+        let tags_json = serde_json::to_string(&spec.tags)?;
         let now = Utc::now().to_rfc3339();
         self.conn.execute(
-            "INSERT INTO monitors (id, name, target_json, interval_secs, timeout_ms, confirm_failures, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO monitors (
+                id, name, group_name, tags_json, target_json, interval_secs,
+                retry_interval_secs, timeout_ms, degraded_latency_ms,
+                confirm_failures, confirm_recoveries, paused, created_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                  name = excluded.name,
+                 group_name = excluded.group_name,
+                 tags_json = excluded.tags_json,
                  target_json = excluded.target_json,
                  interval_secs = excluded.interval_secs,
+                 retry_interval_secs = excluded.retry_interval_secs,
                  timeout_ms = excluded.timeout_ms,
-                 confirm_failures = excluded.confirm_failures",
+                 degraded_latency_ms = excluded.degraded_latency_ms,
+                 confirm_failures = excluded.confirm_failures,
+                 confirm_recoveries = excluded.confirm_recoveries,
+                 paused = excluded.paused",
             params![
                 spec.id,
                 spec.name,
+                spec.group,
+                tags_json,
                 target_json,
                 i64::try_from(spec.interval_secs).unwrap_or(i64::MAX),
+                spec.retry_interval_secs
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                 i64::try_from(spec.timeout_ms).unwrap_or(i64::MAX),
+                spec.degraded_latency_ms
+                    .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
                 i64::from(spec.confirm_failures),
+                i64::from(spec.confirm_recoveries),
+                i64::from(spec.paused),
                 now,
             ],
         )?;
         Ok(())
     }
 
+    /// Lists all persisted monitors ordered by `id`.
+    pub fn list_monitors(&self) -> Result<Vec<MonitorSpec>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, group_name, tags_json, target_json, interval_secs,
+                    retry_interval_secs, timeout_ms, degraded_latency_ms,
+                    confirm_failures, confirm_recoveries, paused
+             FROM monitors ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_monitor)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(UpbeatError::from)
+    }
+
+    /// Deletes a monitor and cascades to its checks and incidents. Returns `true` if a row existed.
+    pub fn delete_monitor(&self, monitor_id: &str) -> Result<bool> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM monitors WHERE id = ?1", params![monitor_id])?;
+        Ok(affected > 0)
+    }
+
+    /// Places `monitor_id` into maintenance silence until `until` and appends [`EventKind::MonitorSilenced`].
+    pub fn silence_monitor(&mut self, monitor_id: &str, until: DateTime<Utc>) -> Result<Event> {
+        let tx = self.conn.transaction()?;
+        let until_str = until.to_rfc3339();
+        let updated = tx.execute(
+            "UPDATE monitors SET silenced_until = ?1 WHERE id = ?2",
+            params![until_str, monitor_id],
+        )?;
+        if updated == 0 {
+            return Err(UpbeatError::NotFound(format!(
+                "monitor `{monitor_id}` not found"
+            )));
+        }
+        let event = insert_event(
+            &tx,
+            EventKind::MonitorSilenced,
+            monitor_id,
+            None,
+            json!({ "silenced_until": until_str }),
+            Utc::now(),
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    /// Returns the configured maintenance silence expiry timestamp for `monitor_id`, if any.
+    pub fn silenced_until(&self, monitor_id: &str) -> Result<Option<DateTime<Utc>>> {
+        let raw: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT silenced_until FROM monitors WHERE id = ?1",
+                params![monitor_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw.flatten() {
+            Some(ts) => {
+                let dt = parse_rfc3339(&ts, 0)?;
+                Ok(Some(dt))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Returns the currently active (`open` or `acknowledged`) incident for `monitor_id`, if any.
     pub fn active_incident(&self, monitor_id: &str) -> Result<Option<Incident>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, monitor_id, state, opened_at, resolved_at, failure_count, last_error
+            "SELECT id, monitor_id, state, opened_at, resolved_at, failure_count,
+                    error_class, last_error, diagnostics_json
              FROM incidents
              WHERE monitor_id = ?1 AND state IN ('open', 'acknowledged')
              ORDER BY id DESC
@@ -130,123 +241,180 @@ impl Storage {
             .map_err(UpbeatError::from)
     }
 
-    /// Persists a probe result and its state machine [`Transition`] in a single transaction,
-    /// returning all emitted append-only [`Event`] records.
+    /// Persists a single probe result and its [`Transition`] atomically.
     pub fn record_check(
         &mut self,
         result: &ProbeResult,
         transition: &Transition,
     ) -> Result<Vec<Event>> {
+        self.record_check_batch(&[(result.clone(), transition.clone(), None)])
+    }
+
+    /// Persists a batch of `(ProbeResult, Transition, tls_warn_days)` tuples in a single
+    /// SQLite transaction and returns all emitted [`Event`]s.
+    pub fn record_check_batch(
+        &mut self,
+        items: &[(ProbeResult, Transition, Option<u32>)],
+    ) -> Result<Vec<Event>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
         let tx = self.conn.transaction()?;
-        let checked_at_str = result.checked_at.to_rfc3339();
+        let mut events = Vec::with_capacity(items.len() * 2);
 
-        tx.execute(
-            "INSERT INTO checks (monitor_id, status, latency_ms, http_status, error, checked_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                result.monitor_id,
-                result.status.as_str(),
-                i64::try_from(result.latency_ms).unwrap_or(i64::MAX),
-                result.http_status.map(i64::from),
-                result.error,
-                checked_at_str,
-            ],
-        )?;
+        for (result, transition, tls_warn_days) in items {
+            let checked_at_str = result.checked_at.to_rfc3339();
+            let error_class_str = result.error_class.map(ErrorClass::as_str);
 
-        let mut events = Vec::new();
-        let check_kind = match result.status {
-            ProbeStatus::Up => EventKind::CheckPassed,
-            ProbeStatus::Down => EventKind::CheckFailed,
-        };
-        let check_payload = json!({
-            "status": result.status,
-            "latency_ms": result.latency_ms,
-            "http_status": result.http_status,
-            "error": result.error,
-        });
-        events.push(insert_event(
-            &tx,
-            check_kind,
-            &result.monitor_id,
-            None,
-            check_payload,
-            result.checked_at,
-        )?);
+            tx.execute(
+                "INSERT INTO checks (
+                    monitor_id, region, status, latency_ms, http_status,
+                    error_class, error, tls_expires_in_days, checked_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    result.monitor_id,
+                    result.region,
+                    result.status.as_str(),
+                    i64::try_from(result.latency_ms).unwrap_or(i64::MAX),
+                    result.http_status.map(i64::from),
+                    error_class_str,
+                    result.error,
+                    result.tls_expires_in_days,
+                    checked_at_str,
+                ],
+            )?;
 
-        match transition {
-            Transition::None => {}
-            Transition::Opened {
-                failure_count,
-                last_error,
-            } => {
-                tx.execute(
-                    "INSERT INTO incidents (monitor_id, state, opened_at, resolved_at, failure_count, last_error)
-                     VALUES (?1, 'open', ?2, NULL, ?3, ?4)",
-                    params![
-                        result.monitor_id,
-                        checked_at_str,
-                        i64::from(*failure_count),
-                        last_error,
-                    ],
-                )?;
-                let incident_id = tx.last_insert_rowid();
-                let payload = json!({
-                    "failure_count": failure_count,
-                    "last_error": last_error,
-                });
+            let check_kind = match result.status {
+                ProbeStatus::Up => EventKind::CheckPassed,
+                ProbeStatus::Degraded => EventKind::CheckDegraded,
+                ProbeStatus::Down => EventKind::CheckFailed,
+            };
+            let check_payload = json!({
+                "region": result.region,
+                "status": result.status,
+                "latency_ms": result.latency_ms,
+                "http_status": result.http_status,
+                "error_class": result.error_class,
+                "error": result.error,
+                "tls_expires_in_days": result.tls_expires_in_days,
+            });
+            events.push(insert_event(
+                &tx,
+                check_kind,
+                &result.monitor_id,
+                None,
+                check_payload,
+                result.checked_at,
+            )?);
+
+            if let (Some(warn_days), Some(days_left)) = (tls_warn_days, result.tls_expires_in_days)
+                && days_left <= i64::from(*warn_days)
+            {
                 events.push(insert_event(
                     &tx,
-                    EventKind::IncidentOpened,
+                    EventKind::CertExpiring,
                     &result.monitor_id,
-                    Some(incident_id),
-                    payload,
+                    None,
+                    json!({
+                        "expires_in_days": days_left,
+                        "warn_days": warn_days,
+                    }),
                     result.checked_at,
                 )?);
             }
-            Transition::StillOpen {
-                failure_count,
-                last_error,
-            } => {
-                tx.execute(
-                    "UPDATE incidents
-                     SET failure_count = ?1, last_error = ?2
-                     WHERE id = (
-                         SELECT id FROM incidents
-                         WHERE monitor_id = ?3 AND state IN ('open', 'acknowledged')
-                         ORDER BY id DESC LIMIT 1
-                     )",
-                    params![i64::from(*failure_count), last_error, result.monitor_id],
-                )?;
-            }
-            Transition::Resolved {
-                recovered_after_failures,
-            } => {
-                let active_id: Option<i64> = tx
-                    .query_row(
-                        "SELECT id FROM incidents
-                         WHERE monitor_id = ?1 AND state IN ('open', 'acknowledged')
-                         ORDER BY id DESC LIMIT 1",
-                        params![result.monitor_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
 
-                if let Some(incident_id) = active_id {
+            match transition {
+                Transition::None => {}
+                Transition::Opened {
+                    failure_count,
+                    last_error,
+                } => {
+                    let diagnostics = build_diagnostics(result);
+                    let diagnostics_json = serde_json::to_string(&diagnostics)?;
                     tx.execute(
-                        "UPDATE incidents SET state = 'resolved', resolved_at = ?1 WHERE id = ?2",
-                        params![checked_at_str, incident_id],
+                        "INSERT INTO incidents (
+                            monitor_id, state, opened_at, resolved_at, failure_count,
+                            error_class, last_error, diagnostics_json
+                         )
+                         VALUES (?1, 'open', ?2, NULL, ?3, ?4, ?5, ?6)",
+                        params![
+                            result.monitor_id,
+                            checked_at_str,
+                            i64::from(*failure_count),
+                            error_class_str,
+                            last_error,
+                            diagnostics_json,
+                        ],
                     )?;
-                    let payload = json!({
-                        "recovered_after_failures": recovered_after_failures,
-                    });
+                    let incident_id = tx.last_insert_rowid();
                     events.push(insert_event(
                         &tx,
-                        EventKind::IncidentResolved,
+                        EventKind::IncidentOpened,
                         &result.monitor_id,
                         Some(incident_id),
-                        payload,
+                        json!({
+                            "failure_count": failure_count,
+                            "error_class": result.error_class,
+                            "last_error": last_error,
+                            "diagnostics": diagnostics,
+                        }),
                         result.checked_at,
                     )?);
+                }
+                Transition::StillOpen {
+                    failure_count,
+                    last_error,
+                } => {
+                    let diagnostics = build_diagnostics(result);
+                    let diagnostics_json = serde_json::to_string(&diagnostics)?;
+                    tx.execute(
+                        "UPDATE incidents
+                         SET failure_count = ?1, error_class = ?2, last_error = ?3, diagnostics_json = ?4
+                         WHERE id = (
+                             SELECT id FROM incidents
+                             WHERE monitor_id = ?5 AND state IN ('open', 'acknowledged')
+                             ORDER BY id DESC LIMIT 1
+                         )",
+                        params![
+                            i64::from(*failure_count),
+                            error_class_str,
+                            last_error,
+                            diagnostics_json,
+                            result.monitor_id,
+                        ],
+                    )?;
+                }
+                Transition::Resolved {
+                    recovered_after_failures,
+                } => {
+                    let active_id: Option<i64> = tx
+                        .query_row(
+                            "SELECT id FROM incidents
+                             WHERE monitor_id = ?1 AND state IN ('open', 'acknowledged')
+                             ORDER BY id DESC LIMIT 1",
+                            params![result.monitor_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+
+                    if let Some(incident_id) = active_id {
+                        tx.execute(
+                            "UPDATE incidents SET state = 'resolved', resolved_at = ?1 WHERE id = ?2",
+                            params![checked_at_str, incident_id],
+                        )?;
+                        events.push(insert_event(
+                            &tx,
+                            EventKind::IncidentResolved,
+                            &result.monitor_id,
+                            Some(incident_id),
+                            json!({
+                                "recovered_after_failures": recovered_after_failures,
+                            }),
+                            result.checked_at,
+                        )?);
+                    }
                 }
             }
         }
@@ -255,14 +423,35 @@ impl Storage {
         Ok(events)
     }
 
+    /// Records a [`EventKind::ConnectivityGuardTripped`] event when outbound connectivity loss is detected.
+    pub fn record_connectivity_guard_tripped(
+        &mut self,
+        monitor_id: &str,
+        baseline_errors: &[String],
+    ) -> Result<Event> {
+        let tx = self.conn.transaction()?;
+        let event = insert_event(
+            &tx,
+            EventKind::ConnectivityGuardTripped,
+            monitor_id,
+            None,
+            json!({ "baseline_errors": baseline_errors }),
+            Utc::now(),
+        )?;
+        tx.commit()?;
+        Ok(event)
+    }
+
     /// Lists incidents ordered newest-first. When `include_resolved` is false,
     /// only `open` and `acknowledged` incidents are returned.
     pub fn list_incidents(&self, include_resolved: bool) -> Result<Vec<Incident>> {
         let sql = if include_resolved {
-            "SELECT id, monitor_id, state, opened_at, resolved_at, failure_count, last_error
+            "SELECT id, monitor_id, state, opened_at, resolved_at, failure_count,
+                    error_class, last_error, diagnostics_json
              FROM incidents ORDER BY id DESC"
         } else {
-            "SELECT id, monitor_id, state, opened_at, resolved_at, failure_count, last_error
+            "SELECT id, monitor_id, state, opened_at, resolved_at, failure_count,
+                    error_class, last_error, diagnostics_json
              FROM incidents WHERE state IN ('open', 'acknowledged') ORDER BY id DESC"
         };
         let mut stmt = self.conn.prepare(sql)?;
@@ -285,7 +474,8 @@ impl Storage {
         }
 
         let incident = tx.query_row(
-            "SELECT id, monitor_id, state, opened_at, resolved_at, failure_count, last_error
+            "SELECT id, monitor_id, state, opened_at, resolved_at, failure_count,
+                    error_class, last_error, diagnostics_json
              FROM incidents WHERE id = ?1",
             params![incident_id],
             row_to_incident,
@@ -304,6 +494,81 @@ impl Storage {
         Ok((incident, event))
     }
 
+    /// Appends a timeline note to an existing incident and emits [`EventKind::IncidentNoteAdded`].
+    pub fn add_incident_note(
+        &mut self,
+        incident_id: i64,
+        author: &str,
+        body: &str,
+    ) -> Result<(IncidentNote, Event)> {
+        let tx = self.conn.transaction()?;
+        let monitor_id: Option<String> = tx
+            .query_row(
+                "SELECT monitor_id FROM incidents WHERE id = ?1",
+                params![incident_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(monitor_id) = monitor_id else {
+            return Err(UpbeatError::NotFound(format!(
+                "incident {incident_id} not found"
+            )));
+        };
+
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        tx.execute(
+            "INSERT INTO incident_notes (incident_id, author, body, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![incident_id, author, body, now_str],
+        )?;
+        let note_id = tx.last_insert_rowid();
+
+        let note = IncidentNote {
+            id: note_id,
+            incident_id,
+            author: author.to_owned(),
+            body: body.to_owned(),
+            created_at: now,
+        };
+        let event = insert_event(
+            &tx,
+            EventKind::IncidentNoteAdded,
+            &monitor_id,
+            Some(incident_id),
+            json!({
+                "note_id": note_id,
+                "author": author,
+                "body": body,
+            }),
+            now,
+        )?;
+        tx.commit()?;
+        Ok((note, event))
+    }
+
+    /// Lists timeline notes for `incident_id` ordered oldest-first.
+    pub fn list_incident_notes(&self, incident_id: i64) -> Result<Vec<IncidentNote>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, incident_id, author, body, created_at
+             FROM incident_notes
+             WHERE incident_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![incident_id], |row| {
+            let created_str: String = row.get(4)?;
+            Ok(IncidentNote {
+                id: row.get(0)?,
+                incident_id: row.get(1)?,
+                author: row.get(2)?,
+                body: row.get(3)?,
+                created_at: parse_rfc3339(&created_str, 4)?,
+            })
+        })?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(UpbeatError::from)
+    }
+
     /// Returns append-only events strictly after `since_seq_id` ordered ascending up to `limit`.
     pub fn list_events_since(&self, since_seq_id: i64, limit: usize) -> Result<Vec<Event>> {
         let mut stmt = self.conn.prepare(
@@ -318,6 +583,79 @@ impl Storage {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(UpbeatError::from)
     }
+}
+
+fn migrate_v02_columns(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "monitors", "group_name", "group_name TEXT")?;
+    ensure_column(
+        conn,
+        "monitors",
+        "tags_json",
+        "tags_json TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(
+        conn,
+        "monitors",
+        "retry_interval_secs",
+        "retry_interval_secs INTEGER",
+    )?;
+    ensure_column(
+        conn,
+        "monitors",
+        "degraded_latency_ms",
+        "degraded_latency_ms INTEGER",
+    )?;
+    ensure_column(
+        conn,
+        "monitors",
+        "confirm_recoveries",
+        "confirm_recoveries INTEGER NOT NULL DEFAULT 1",
+    )?;
+    ensure_column(conn, "monitors", "paused", "paused INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "monitors", "silenced_until", "silenced_until TEXT")?;
+
+    ensure_column(conn, "checks", "region", "region TEXT NOT NULL DEFAULT 'local'")?;
+    ensure_column(conn, "checks", "error_class", "error_class TEXT")?;
+    ensure_column(
+        conn,
+        "checks",
+        "tls_expires_in_days",
+        "tls_expires_in_days INTEGER",
+    )?;
+
+    ensure_column(conn, "incidents", "error_class", "error_class TEXT")?;
+    ensure_column(conn, "incidents", "diagnostics_json", "diagnostics_json TEXT")?;
+    Ok(())
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    alter_definition: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !existing.iter().any(|name| name == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {alter_definition}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn build_diagnostics(result: &ProbeResult) -> serde_json::Value {
+    json!({
+        "region": result.region,
+        "http_status": result.http_status,
+        "latency_ms": result.latency_ms,
+        "error_class": result.error_class,
+        "response_headers": result.response_headers,
+        "response_body_snippet": result.response_body_snippet,
+    })
 }
 
 fn insert_event(
@@ -346,11 +684,47 @@ fn insert_event(
     })
 }
 
+fn row_to_monitor(row: &rusqlite::Row<'_>) -> rusqlite::Result<MonitorSpec> {
+    let tags_str: String = row.get(3)?;
+    let target_str: String = row.get(4)?;
+    let interval_raw: i64 = row.get(5)?;
+    let retry_raw: Option<i64> = row.get(6)?;
+    let timeout_raw: i64 = row.get(7)?;
+    let degraded_raw: Option<i64> = row.get(8)?;
+    let confirm_failures_raw: i64 = row.get(9)?;
+    let confirm_recoveries_raw: i64 = row.get(10)?;
+    let paused_raw: i64 = row.get(11)?;
+
+    let tags: BTreeSet<String> = serde_json::from_str(&tags_str).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    let target: MonitorTarget = serde_json::from_str(&target_str).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+
+    Ok(MonitorSpec {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        group: row.get(2)?,
+        tags,
+        target,
+        interval_secs: u64::try_from(interval_raw).unwrap_or(30).max(1),
+        retry_interval_secs: retry_raw.map(|v| u64::try_from(v).unwrap_or(5).max(1)),
+        timeout_ms: u64::try_from(timeout_raw).unwrap_or(5000).max(1),
+        degraded_latency_ms: degraded_raw.map(|v| u64::try_from(v).unwrap_or(0)),
+        confirm_failures: u32::try_from(confirm_failures_raw).unwrap_or(2).max(1),
+        confirm_recoveries: u32::try_from(confirm_recoveries_raw).unwrap_or(1).max(1),
+        paused: paused_raw != 0,
+    })
+}
+
 fn row_to_incident(row: &rusqlite::Row<'_>) -> rusqlite::Result<Incident> {
     let state_str: String = row.get(2)?;
     let opened_str: String = row.get(3)?;
     let resolved_str: Option<String> = row.get(4)?;
     let failure_count_raw: i64 = row.get(5)?;
+    let error_class_str: Option<String> = row.get(6)?;
+    let diagnostics_str: Option<String> = row.get(8)?;
 
     let state = IncidentState::from_str(&state_str).map_err(|err| {
         rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(err))
@@ -360,6 +734,20 @@ fn row_to_incident(row: &rusqlite::Row<'_>) -> rusqlite::Result<Incident> {
         .as_deref()
         .map(|s| parse_rfc3339(s, 4))
         .transpose()?;
+    let error_class = error_class_str
+        .as_deref()
+        .map(ErrorClass::from_str)
+        .transpose()
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(err))
+        })?;
+    let diagnostics = diagnostics_str
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(err))
+        })?;
 
     Ok(Incident {
         id: row.get(0)?,
@@ -368,7 +756,9 @@ fn row_to_incident(row: &rusqlite::Row<'_>) -> rusqlite::Result<Incident> {
         opened_at,
         resolved_at,
         failure_count: u32::try_from(failure_count_raw).unwrap_or(0),
-        last_error: row.get(6)?,
+        error_class,
+        last_error: row.get(7)?,
+        diagnostics,
     })
 }
 

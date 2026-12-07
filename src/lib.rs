@@ -3,9 +3,11 @@
 //! Agent-native, high-performance uptime monitor and incident engine built with Rust and SQLite.
 //!
 //! ## Overview
-//! - **Probing**: Async HTTP(S) and TCP probes via [`Prober`].
-//! - **Anti-flapping**: [`MonitorStateMachine`] turns consecutive failures into structured incident [`Transition`]s.
-//! - **Persistence**: [`Storage`] writes checks, incidents, and cursor-addressable [`Event`]s to SQLite (WAL mode) atomically.
+//! - **Configuration**: Declarative multi-website TOML loader via [`UpbeatConfig`].
+//! - **Probing**: Async HTTP(S) (methods, headers, status ranges, body assertions, TLS expiry) and TCP probes via [`Prober`].
+//! - **Anti-flapping**: [`MonitorStateMachine`] turns consecutive failures and recoveries into structured incident [`Transition`]s.
+//! - **Persistence**: [`Storage`] and batched [`StorageWriter`] write checks, incidents, notes, and cursor-addressable [`Event`]s to SQLite (WAL mode).
+//! - **Scheduling**: [`Scheduler`] runs concurrent monitors with startup jitter, fast-retry confirmation, maintenance silence, and self-connectivity protection.
 //!
 //! ## Example
 //! ```no_run
@@ -27,16 +29,23 @@
 //! # }
 //! ```
 
+pub mod config;
 pub mod error;
 pub mod incident;
 pub mod model;
 pub mod probe;
+pub mod scheduler;
 pub mod storage;
+pub mod writer;
 
+pub use config::{DaemonConfig, UpbeatConfig};
 pub use error::{Result, UpbeatError};
 pub use incident::{MonitorStateMachine, Transition};
 pub use model::{
-    Event, EventKind, Incident, IncidentState, MonitorSpec, MonitorTarget, ProbeResult, ProbeStatus,
+    ErrorClass, Event, EventKind, HttpMethod, Incident, IncidentNote, IncidentState, MonitorSpec,
+    MonitorTarget, ProbeResult, ProbeStatus,
 };
 pub use probe::Prober;
+pub use scheduler::{Scheduler, SchedulerConfig, SchedulerHandle};
 pub use storage::Storage;
+pub use writer::StorageWriter;

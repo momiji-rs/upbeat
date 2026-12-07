@@ -1,0 +1,296 @@
+//! Declarative TOML configuration loader and validator for multi-website monitoring.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::error::{Result, UpbeatError};
+use crate::model::{HttpMethod, MonitorSpec, MonitorTarget};
+
+const fn default_max_concurrency() -> usize {
+    32
+}
+
+const fn default_write_batch_size() -> usize {
+    50
+}
+
+const fn default_write_flush_ms() -> u64 {
+    500
+}
+
+fn default_db_path() -> PathBuf {
+    PathBuf::from("upbeat.db")
+}
+
+fn default_region() -> String {
+    "local".to_owned()
+}
+
+const fn default_interval_secs() -> u64 {
+    30
+}
+
+const fn default_timeout_ms() -> u64 {
+    5000
+}
+
+const fn default_confirm_failures() -> u32 {
+    2
+}
+
+const fn default_confirm_recoveries() -> u32 {
+    1
+}
+
+const fn default_status_min() -> u16 {
+    200
+}
+
+const fn default_status_max() -> u16 {
+    299
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Daemon-wide runtime configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct DaemonConfig {
+    /// Path to the SQLite database file.
+    #[serde(default = "default_db_path")]
+    pub db: PathBuf,
+    /// Region label attached to checks and diagnostics.
+    #[serde(default = "default_region")]
+    pub region: String,
+    /// Maximum concurrent in-flight probes across all monitors.
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
+    /// Maximum check records accumulated before flushing a SQLite batch transaction.
+    #[serde(default = "default_write_batch_size")]
+    pub write_batch_size: usize,
+    /// Maximum milliseconds between SQLite batch flushes.
+    #[serde(default = "default_write_flush_ms")]
+    pub write_flush_ms: u64,
+    /// Baseline endpoints probed when opening an incident to detect local network loss.
+    #[serde(default)]
+    pub connectivity_check_targets: Vec<String>,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            db: default_db_path(),
+            region: default_region(),
+            max_concurrency: default_max_concurrency(),
+            write_batch_size: default_write_batch_size(),
+            write_flush_ms: default_write_flush_ms(),
+            connectivity_check_targets: Vec::new(),
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// Parses and validates `connectivity_check_targets` as [`MonitorTarget`]s.
+    pub fn parsed_connectivity_targets(&self) -> Result<Vec<MonitorTarget>> {
+        self.connectivity_check_targets
+            .iter()
+            .map(|raw| MonitorTarget::parse(raw, 200))
+            .collect()
+    }
+}
+
+/// Parsed and validated multi-monitor configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpbeatConfig {
+    /// Daemon runtime settings.
+    pub daemon: DaemonConfig,
+    /// Validated monitor specifications.
+    pub monitors: Vec<MonitorSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawConfigFile {
+    #[serde(default)]
+    daemon: DaemonConfig,
+    #[serde(default)]
+    monitors: Vec<MonitorEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MonitorEntry {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    tcp: Option<String>,
+    #[serde(default)]
+    method: HttpMethod,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    expected_status: Option<u16>,
+    #[serde(default = "default_status_min")]
+    expected_status_min: u16,
+    #[serde(default = "default_status_max")]
+    expected_status_max: u16,
+    #[serde(default = "default_true")]
+    follow_redirects: bool,
+    #[serde(default)]
+    body_contains: Option<String>,
+    #[serde(default)]
+    body_not_contains: Option<String>,
+    #[serde(default)]
+    tls_warn_days: Option<u32>,
+    #[serde(default = "default_interval_secs")]
+    interval_secs: u64,
+    #[serde(default)]
+    retry_interval_secs: Option<u64>,
+    #[serde(default = "default_timeout_ms")]
+    timeout_ms: u64,
+    #[serde(default)]
+    degraded_latency_ms: Option<u64>,
+    #[serde(default = "default_confirm_failures")]
+    confirm_failures: u32,
+    #[serde(default = "default_confirm_recoveries")]
+    confirm_recoveries: u32,
+    #[serde(default)]
+    paused: bool,
+}
+
+impl UpbeatConfig {
+    /// Parses and validates configuration from a TOML string.
+    pub fn from_toml_str(content: &str) -> Result<Self> {
+        let raw: RawConfigFile =
+            toml::from_str(content).map_err(|err| UpbeatError::Config(err.to_string()))?;
+
+        let mut daemon = raw.daemon;
+        daemon.max_concurrency = daemon.max_concurrency.max(1);
+        daemon.write_batch_size = daemon.write_batch_size.max(1);
+        daemon.write_flush_ms = daemon.write_flush_ms.max(10);
+        if daemon.region.trim().is_empty() {
+            daemon.region = default_region();
+        }
+        // Validate connectivity targets eagerly
+        let _ = daemon.parsed_connectivity_targets()?;
+
+        let mut seen_ids = HashSet::new();
+        let mut monitors = Vec::with_capacity(raw.monitors.len());
+
+        for entry in raw.monitors {
+            let id = entry.id.trim().to_owned();
+            if id.is_empty() {
+                return Err(UpbeatError::Config(
+                    "monitor `id` cannot be empty".to_owned(),
+                ));
+            }
+            if !seen_ids.insert(id.clone()) {
+                return Err(UpbeatError::Config(format!(
+                    "duplicate monitor `id` `{id}`"
+                )));
+            }
+
+            let target = match (entry.url, entry.tcp) {
+                (Some(url), None) => {
+                    let (min_status, max_status) = match entry.expected_status {
+                        Some(exact) => (exact, exact),
+                        None => (entry.expected_status_min, entry.expected_status_max),
+                    };
+                    if min_status > max_status {
+                        return Err(UpbeatError::Config(format!(
+                            "monitor `{id}` has expected_status_min ({min_status}) > expected_status_max ({max_status})"
+                        )));
+                    }
+                    // Validate URL scheme and host via MonitorTarget::parse
+                    let base = MonitorTarget::parse(&url, min_status)?;
+                    match base {
+                        MonitorTarget::Http { url, .. } => MonitorTarget::Http {
+                            url,
+                            expected_status_min: min_status,
+                            expected_status_max: max_status,
+                            method: entry.method,
+                            headers: entry.headers,
+                            body: entry.body,
+                            follow_redirects: entry.follow_redirects,
+                            body_contains: entry.body_contains,
+                            body_not_contains: entry.body_not_contains,
+                            tls_warn_days: entry.tls_warn_days,
+                        },
+                        MonitorTarget::Tcp { .. } => {
+                            return Err(UpbeatError::Config(format!(
+                                "monitor `{id}` specified `url` with tcp:// scheme"
+                            )));
+                        }
+                    }
+                }
+                (None, Some(tcp)) => {
+                    let normalized = if tcp.trim().starts_with("tcp://") {
+                        tcp
+                    } else {
+                        format!("tcp://{}", tcp.trim())
+                    };
+                    MonitorTarget::parse(&normalized, 200)?
+                }
+                (Some(_), Some(_)) => {
+                    return Err(UpbeatError::Config(format!(
+                        "monitor `{id}` cannot specify both `url` and `tcp`"
+                    )));
+                }
+                (None, None) => {
+                    return Err(UpbeatError::Config(format!(
+                        "monitor `{id}` must specify either `url` or `tcp`"
+                    )));
+                }
+            };
+
+            let tags: BTreeSet<String> = entry
+                .tags
+                .into_iter()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+                .collect();
+
+            monitors.push(MonitorSpec {
+                id: id.clone(),
+                name: entry
+                    .name
+                    .map(|n| n.trim().to_owned())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(id),
+                group: entry
+                    .group
+                    .map(|g| g.trim().to_owned())
+                    .filter(|g| !g.is_empty()),
+                tags,
+                target,
+                interval_secs: entry.interval_secs.max(1),
+                retry_interval_secs: entry.retry_interval_secs.map(|s| s.max(1)),
+                timeout_ms: entry.timeout_ms.max(1),
+                degraded_latency_ms: entry.degraded_latency_ms,
+                confirm_failures: entry.confirm_failures.max(1),
+                confirm_recoveries: entry.confirm_recoveries.max(1),
+                paused: entry.paused,
+            });
+        }
+
+        Ok(Self { daemon, monitors })
+    }
+
+    /// Reads and parses a TOML configuration file from disk.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let content = fs::read_to_string(path)?;
+        Self::from_toml_str(&content)
+    }
+}
