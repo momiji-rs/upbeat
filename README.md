@@ -32,7 +32,7 @@ cargo build --release
 - **Docker + Litestream (R2/S3 continuous WAL backup)**: See [Dockerfile](Dockerfile), [deploy/docker-compose.yml](deploy/docker-compose.yml), and [deploy/litestream.yml](deploy/litestream.yml).
 - **Hetzner / Linux VPS**: See [deploy/hetzner/upbeat.service](deploy/hetzner/upbeat.service) and [deploy/hetzner/cloud-init.yaml](deploy/hetzner/cloud-init.yaml).
 - **GKE / Kubernetes**: See the single-replica StatefulSet Helm chart in [deploy/helm/upbeat](deploy/helm/upbeat/Chart.yaml).
-- **Cloudflare Workers Edge Watchdog**: See [edge/upbeat-edge](edge/upbeat-edge/wrangler.toml) (`wrangler deploy`).
+- **Cloudflare Workers Edge Watchdog**: See [edge/upbeat-edge](edge/upbeat-edge/scripts/build.ts) (`bun run build && cf deploy --prebuilt`).
 
 ## Multi-Website Daemon + API / MCP (`upbeat.toml`)
 
