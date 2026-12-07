@@ -546,7 +546,7 @@ fn model_conversions_display_and_tls_warn_days() {
 #[test]
 fn config_from_file_and_edge_validations() {
     let example = UpbeatConfig::from_file("upbeat.example.toml").unwrap();
-    assert_eq!(example.monitors.len(), 3);
+    assert_eq!(example.monitors.len(), 4);
     assert_eq!(example.daemon.region, "eu-central");
 
     // Defaults, clamping, exact expected_status, tcp:// prefix, blank region
