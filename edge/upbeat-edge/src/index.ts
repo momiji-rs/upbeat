@@ -63,10 +63,47 @@ export async function handleEdgeFetch(request: Request, env: EdgeEnv): Promise<R
     }
   }
 
+  if (request.method === "POST" && url.pathname === "/public/v1/subscribe") {
+    if (!env.CORE_ORIGIN_URL) {
+      return jsonResponse(
+        {
+          error:
+            "Subscription origin is unavailable on edge-only mode (CORE_ORIGIN_URL not configured).",
+        },
+        503,
+      );
+    }
+    const targetUrl = `${env.CORE_ORIGIN_URL.trim().replace(/\/$/, "")}/public/v1/subscribe`;
+    try {
+      const upstream = await fetch(targetUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: await request.text(),
+        signal: AbortSignal.timeout(5000),
+      });
+      return new Response(await upstream.text(), {
+        status: upstream.status,
+        headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    } catch {
+      return jsonResponse(
+        { error: "Subscription origin is temporarily unreachable." },
+        503,
+      );
+    }
+  }
+
   if (
     url.pathname === "/heartbeat" ||
     url.pathname === "/status" ||
     url.pathname === "/status.json" ||
+    url.pathname === "/status.css" ||
+    url.pathname === "/public/v1/status.json" ||
+    url.pathname.startsWith("/public/v1/incidents/") ||
+    url.pathname.startsWith("/incidents/") ||
+    url.pathname.startsWith("/badge/") ||
+    url.pathname === "/rss.xml" ||
+    url.pathname === "/atom.xml" ||
     url.pathname === "/"
   ) {
     const id = env.WATCHDOG.idFromName("singleton");
