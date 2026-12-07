@@ -1,0 +1,61 @@
+# Example multi-website configuration for `upbeat daemon`
+
+[daemon]
+db = "upbeat.db"
+region = "eu-central"
+max_concurrency = 32
+write_batch_size = 50
+write_flush_ms = 500
+# If all baseline targets fail right when an incident is about to open,
+# upbeat suppresses false outage incidents and logs `connectivity_guard_tripped`.
+connectivity_check_targets = [
+  "tcp://1.1.1.1:443",
+  "tcp://8.8.8.8:53",
+]
+
+[[monitors]]
+id = "prod-web"
+name = "Production Website"
+group = "production"
+tags = ["web", "public"]
+url = "https://example.com"
+method = "GET"
+expected_status_min = 200
+expected_status_max = 299
+follow_redirects = true
+body_contains = "Example Domain"
+tls_warn_days = 14
+interval_secs = 30
+retry_interval_secs = 5
+timeout_ms = 5000
+degraded_latency_ms = 1200
+confirm_failures = 2
+confirm_recoveries = 1
+
+[[monitors]]
+id = "api-health"
+name = "API Health Endpoint"
+group = "production"
+tags = ["api"]
+url = "https://httpbin.org/status/200"
+method = "GET"
+expected_status = 200
+interval_secs = 20
+retry_interval_secs = 5
+timeout_ms = 3000
+confirm_failures = 2
+
+[monitors.headers]
+Accept = "application/json"
+X-Probe = "upbeat"
+
+[[monitors]]
+id = "postgres-primary"
+name = "Primary PostgreSQL"
+group = "infra"
+tags = ["db"]
+tcp = "127.0.0.1:5432"
+interval_secs = 15
+timeout_ms = 2000
+confirm_failures = 3
+paused = true
