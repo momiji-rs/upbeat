@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>__UPBEAT_TITLE__</title>
+  <link rel="stylesheet" href="/status.css" />
+</head>
+<body class="min-h-screen bg-[#F7F6F2] text-stone-900 font-sans antialiased selection:bg-amber-200">
+  <script id="upbeat-config" type="application/json">__UPBEAT_CONFIG__</script>
+  <div id="edgeFailoverBanner" class="hidden border-b border-rose-500/40 bg-rose-600 px-4 py-2 text-center text-xs font-semibold text-white"></div>
+
+  <header class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-4 pt-8 pb-6 sm:px-6">
+    <div class="flex items-center gap-3">
+      <div id="brandLogo" class="flex h-10 w-10 items-center justify-center rounded-2xl bg-stone-900 text-sm font-bold text-amber-300 shadow-sm">UP</div>
+      <div>
+        <div class="flex items-center gap-2">
+          <span id="brandTitle" class="text-lg font-bold tracking-tight text-stone-900">Status</span>
+          <span id="brandDomain" class="hidden rounded-full bg-white px-2.5 py-0.5 font-mono text-[11px] text-stone-500 ring-1 ring-stone-200"></span>
+        </div>
+        <p id="brandDesc" class="text-xs text-stone-500">Real-time service status and incident history</p>
+      </div>
+    </div>
+    <div class="flex items-center gap-2.5">
+      <a id="supportLink" href="#" target="_blank" rel="noopener noreferrer" class="hidden rounded-full bg-white px-3.5 py-2 text-xs font-medium text-stone-700 ring-1 ring-stone-200 hover:bg-stone-50">Support</a>
+      <button type="button" id="jumpSubBtn" class="rounded-full bg-stone-900 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-stone-800">Get Notified</button>
+    </div>
+  </header>
+
+  <main class="mx-auto max-w-6xl px-4 pb-20 sm:px-6">
+    <section id="bentoHero" class="grid gap-4 md:grid-cols-12"></section>
+
+    <nav class="mt-8 flex flex-wrap items-center justify-between gap-3">
+      <div class="inline-flex flex-wrap gap-1 rounded-2xl bg-stone-200/70 p-1 text-xs font-semibold">
+        <button type="button" data-view="overview" class="v-tab rounded-xl px-4 py-2 transition">Overview &amp; Services</button>
+        <button type="button" data-view="incidents" class="v-tab rounded-xl px-4 py-2 transition">Incidents &amp; History</button>
+        <button type="button" data-view="maintenance" class="v-tab rounded-xl px-4 py-2 transition">Scheduled Maintenance</button>
+        <button type="button" data-view="subscribe" class="v-tab rounded-xl px-4 py-2 transition">Subscribe &amp; Feeds</button>
+      </div>
+      <span class="text-xs text-stone-500">Click an incident to open detail drawer</span>
+    </nav>
+
+    <section id="panel-overview" class="v-panel mt-5 space-y-6"></section>
+    <section id="panel-incidents" class="v-panel mt-5 hidden"></section>
+    <section id="panel-maintenance" class="v-panel mt-5 hidden"></section>
+    <section id="panel-subscribe" class="v-panel mt-5 hidden">
+      <div class="grid gap-5 md:grid-cols-2">
+        <div class="rounded-2xl bg-white p-6 shadow-xs ring-1 ring-stone-200/80">
+          <span class="rounded-full bg-amber-100 px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-900">Email Alerts</span>
+          <h3 class="mt-3 text-base font-bold text-stone-900">Get status updates in your inbox</h3>
+          <form id="bentoEmail" class="mt-4 space-y-3">
+            <input type="email" name="target" required placeholder="team@company.com" class="w-full rounded-xl border border-stone-200 bg-[#FBFBF9] px-3.5 py-2.5 text-sm outline-none focus:border-stone-900" />
+            <button type="submit" class="w-full rounded-xl bg-stone-900 py-2.5 text-xs font-semibold text-white hover:bg-stone-800">Subscribe via Email</button>
+          </form>
+          <div id="bentoEmailFb" class="mt-3 hidden"></div>
+        </div>
+        <div class="space-y-5">
+          <div class="rounded-2xl bg-white p-6 shadow-xs ring-1 ring-stone-200/80">
+            <span class="rounded-full bg-emerald-100 px-2.5 py-0.5 font-mono text-[11px] font-medium text-emerald-900">Automation</span>
+            <h3 class="mt-3 text-base font-bold text-stone-900">Webhook / Slack / Discord</h3>
+            <form id="bentoHook" class="mt-3 space-y-2.5">
+              <select name="kind" class="w-full rounded-xl border border-stone-200 bg-[#FBFBF9] px-3 py-2 text-xs">
+                <option value="webhook">HTTP Webhook (HMAC-SHA256)</option>
+                <option value="slack">Slack Incoming Webhook</option>
+                <option value="discord">Discord Webhook</option>
+              </select>
+              <div class="flex gap-2">
+                <input type="url" name="target" required placeholder="https://..." class="flex-1 rounded-xl border border-stone-200 bg-[#FBFBF9] px-3 py-2 font-mono text-xs outline-none focus:border-stone-900" />
+                <button type="submit" class="rounded-xl bg-stone-900 px-4 py-2 text-xs font-semibold text-white hover:bg-stone-800">Connect</button>
+              </div>
+            </form>
+            <div id="bentoHookFb" class="mt-3 hidden"></div>
+          </div>
+          <div class="rounded-2xl bg-white p-6 shadow-xs ring-1 ring-stone-200/80">
+            <h3 class="text-sm font-bold text-stone-900">Feeds (RSS / Atom / JSON)</h3>
+            <div class="mt-3 space-y-2 font-mono text-xs">
+              <a href="/rss.xml" class="flex justify-between rounded-xl bg-[#F7F6F2] px-3 py-2 hover:bg-stone-200"><span>RSS 2.0</span><span>/rss.xml</span></a>
+              <a href="/atom.xml" class="flex justify-between rounded-xl bg-[#F7F6F2] px-3 py-2 hover:bg-stone-200"><span>Atom 1.0</span><span>/atom.xml</span></a>
+              <a href="/public/v1/status.json" class="flex justify-between rounded-xl bg-[#F7F6F2] px-3 py-2 hover:bg-stone-200"><span>JSON API</span><span>/public/v1/status.json</span></a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-Over Incident Drawer -->
+  <div id="drawerBackdrop" class="fixed inset-0 z-50 hidden justify-end bg-stone-950/40 backdrop-blur-xs">
+    <div class="flex h-full w-full max-w-lg flex-col justify-between overflow-y-auto bg-white p-6 shadow-2xl">
+      <div>
+        <div class="flex items-center justify-between border-b border-stone-200 pb-4">
+          <div id="drawerId" class="font-mono text-xs text-stone-500"></div>
+          <button type="button" id="closeDrawerBtn" class="rounded-full bg-stone-100 px-2.5 py-1 text-xs font-medium text-stone-600 hover:bg-stone-200">Close ✕</button>
+        </div>
+        <div id="drawerBody" class="mt-5"></div>
+      </div>
+      <div class="mt-6 border-t border-stone-200 pt-4">
+        <div class="text-xs font-semibold text-stone-900">Notify me on updates to this incident</div>
+        <form id="drawerSubForm" class="mt-2 flex gap-2">
+          <input type="email" name="target" required placeholder="you@company.com" class="flex-1 rounded-xl border border-stone-200 px-3 py-2 text-xs outline-none focus:border-stone-900" />
+          <button type="submit" class="rounded-xl bg-stone-900 px-3.5 py-2 text-xs font-semibold text-white">Notify</button>
+        </form>
+        <div id="drawerSubFb" class="mt-2 hidden"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="lwTooltip" class="pointer-events-none fixed z-50 hidden rounded-lg border border-stone-800 bg-stone-900 px-2.5 py-1.5 text-xs text-white shadow-xl"></div>
+
+  <script>
+    (function () {
+      const cfg = JSON.parse(document.getElementById("upbeat-config").textContent || "{}");
+      if (cfg.title) { document.title = cfg.title; document.getElementById("brandTitle").textContent = cfg.title; }
+      if (cfg.description) document.getElementById("brandDesc").textContent = cfg.description;
+      if (cfg.domain) { const d = document.getElementById("brandDomain"); d.textContent = cfg.domain; d.classList.remove("hidden"); }
+      if (cfg.support_url) { const s = document.getElementById("supportLink"); s.href = cfg.support_url; s.classList.remove("hidden"); }
+
+      let latestSnap = null;
+      let activeIncForDrawer = null;
+
+      function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+      function fmtUtc(iso) { return iso ? String(iso).replace("T", " ").slice(0, 19) + " UTC" : ""; }
+      function fmtPct(v) { return typeof v === "number" ? v.toFixed(2) + "%" : "n/a"; }
+
+      const stStyles = {
+        up: { label: "Operational", badge: "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200", dot: "bg-emerald-500" },
+        degraded: { label: "Degraded", badge: "bg-amber-50 text-amber-800 ring-1 ring-amber-200", dot: "bg-amber-500" },
+        down: { label: "Disrupted", badge: "bg-rose-50 text-rose-700 ring-1 ring-rose-200", dot: "bg-rose-500" },
+        unknown: { label: "Pending", badge: "bg-stone-100 text-stone-600 ring-1 ring-stone-200", dot: "bg-stone-400" },
+      };
+
+      function setView(name) {
+        document.querySelectorAll(".v-tab").forEach((b) => {
+          const active = b.dataset.view === name;
+          b.className = active ? "v-tab rounded-xl px-4 py-2 transition bg-white text-stone-900 shadow-xs" : "v-tab rounded-xl px-4 py-2 transition text-stone-600 hover:text-stone-900";
+        });
+        document.querySelectorAll(".v-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `panel-${name}`));
+      }
+      document.querySelectorAll(".v-tab").forEach((b) => b.addEventListener("click", () => setView(b.dataset.view)));
+      setView("overview");
+
+      function openDrawer(incId) {
+        if (!latestSnap) return;
+        const inc = (latestSnap.incidents || []).find((i) => i.id === incId);
+        if (!inc) return;
+        activeIncForDrawer = inc.id;
+        document.getElementById("drawerId").textContent = `INCIDENT #${inc.id} · ${inc.monitor_name}`;
+        document.getElementById("drawerBody").innerHTML = `
+          <span class="inline-flex rounded-full bg-stone-100 px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase text-stone-800">${esc(inc.state)}</span>
+          <h3 class="mt-2 text-lg font-bold text-stone-900">${esc(inc.title || inc.monitor_name)}</h3>
+          <p class="mt-2 text-xs text-stone-600">${esc(inc.postmortem?.summary || inc.last_error || "Tracking active probe incident.")}</p>
+          <div class="mt-5 space-y-4 border-l-2 border-stone-200 pl-4">
+            ${(inc.updates || [])
+              .map((u) => `<div><div class="flex items-center gap-2 text-[11px]"><span class="font-mono font-semibold uppercase">${esc(u.phase)}</span><span class="text-stone-400">${fmtUtc(u.created_at)}</span></div><p class="mt-1 text-xs text-stone-600">${esc(u.body)}</p></div>`)
+              .join("") || `<p class="text-xs text-stone-400">Opened at ${fmtUtc(inc.opened_at)}</p>`}
+          </div>
+          <div class="mt-6"><a href="/incidents/${inc.id}" class="inline-flex rounded-xl bg-stone-100 px-3.5 py-2 text-xs font-semibold text-stone-800 hover:bg-stone-200">Full Incident &amp; Postmortem Page →</a></div>
+        `;
+        const bd = document.getElementById("drawerBackdrop");
+        bd.classList.remove("hidden");
+        bd.classList.add("flex");
+      }
+
+      document.getElementById("closeDrawerBtn").addEventListener("click", () => {
+        const bd = document.getElementById("drawerBackdrop");
+        bd.classList.add("hidden");
+        bd.classList.remove("flex");
+      });
+
+      function buildBars(m) {
+        const buckets = m.daily_history && m.daily_history.length > 0 ? m.daily_history : null;
+        if (!buckets) {
+          const cls = m.latest_status === "up" ? "bg-emerald-500" : m.latest_status === "down" ? "bg-rose-500" : "bg-stone-300";
+          return `<div class="flex items-end gap-[2px]"><span class="h-6 flex-1 rounded-[2px] ${cls}"></span></div>`;
+        }
+        return `<div class="flex items-end gap-[2px]">${buckets
+          .slice(-60)
+          .map((b) => {
+            const st = b.down_checks > 0 ? "down" : b.degraded_checks > 0 ? "degraded" : "up";
+            const cls = st === "up" ? "bg-emerald-500 hover:bg-emerald-400" : st === "degraded" ? "bg-amber-400 hover:bg-amber-300" : "bg-rose-500 hover:bg-rose-400";
+            const pct = b.total_checks > 0 ? (((b.up_checks + b.degraded_checks) / b.total_checks) * 100).toFixed(2) : "100.00";
+            return `<span data-bar data-date="${esc(String(b.bucket_start).slice(0, 10))}" data-pct="${pct}" class="h-6 flex-1 min-w-[3px] rounded-[2px] cursor-pointer ${cls}"></span>`;
+          })
+          .join("")}</div>`;
+      }
+
+      function render(snap) {
+        latestSnap = snap;
+        const eb = document.getElementById("edgeFailoverBanner");
+        if (snap.core_down) { eb.textContent = `Core unreachable since ${fmtUtc(snap.core_down_since)} — Edge Failover Mode`; eb.classList.remove("hidden"); } else { eb.classList.add("hidden"); }
+
+        const monitors = snap.monitors || [];
+        const incidents = snap.incidents || [];
+        const hasDown = monitors.some((m) => m.latest_status === "down");
+        const hasDeg = monitors.some((m) => m.latest_status === "degraded") || snap.open_incidents > 0;
+        const label = hasDown ? "Service Disruption" : hasDeg ? "Partial Degradation" : "All Systems Operational";
+        const pillCls = hasDown ? "bg-rose-50 text-rose-700 ring-rose-200" : hasDeg ? "bg-amber-50 text-amber-800 ring-amber-200" : "bg-emerald-50 text-emerald-700 ring-emerald-200";
+        const dotCls = hasDown ? "bg-rose-500" : hasDeg ? "bg-amber-500" : "bg-emerald-500";
+        const nextM = (snap.maintenances || [])[0];
+
+        document.getElementById("bentoHero").innerHTML = `
+          <div class="md:col-span-6 rounded-2xl bg-white p-6 shadow-xs ring-1 ring-stone-200/80 flex flex-col justify-between">
+            <div>
+              <span class="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold ring-1 ${pillCls}"><span class="h-2 w-2 rounded-full ${dotCls}"></span>${label}</span>
+              <h1 class="mt-3 text-2xl font-bold tracking-tight text-stone-900">${esc(cfg.title || snap.title)}</h1>
+              <p class="mt-1 text-sm text-stone-500">${monitors.length} services · ${snap.open_incidents || 0} open incident(s)</p>
+            </div>
+            <div class="mt-4 text-xs text-stone-400">Updated ${fmtUtc(snap.generated_at)}</div>
+          </div>
+          <div class="md:col-span-3 rounded-2xl bg-white p-5 shadow-xs ring-1 ring-stone-200/80">
+            <div class="text-xs font-medium text-stone-400">90-Day SLA</div>
+            <div class="mt-2 font-mono text-3xl font-bold text-stone-900">${fmtPct(snap.overall_uptime_pct_90d)}</div>
+            <div class="mt-2 text-xs text-stone-500">Region: <span class="font-mono">${esc(snap.region || "local")}</span></div>
+          </div>
+          <div class="md:col-span-3 rounded-2xl bg-white p-5 shadow-xs ring-1 ring-stone-200/80">
+            <div class="text-xs font-medium text-stone-400">Next Maintenance</div>
+            <div class="mt-2 text-sm font-bold text-stone-900">${nextM ? esc(nextM.title) : "No upcoming windows"}</div>
+            <div class="mt-1 font-mono text-[11px] text-stone-500">${nextM ? fmtUtc(nextM.scheduled_start) : ""}</div>
+          </div>
+        `;
+
+        const grouped = new Map();
+        for (const m of monitors) {
+          const g = m.group || "Services";
+          if (!grouped.has(g)) grouped.set(g, []);
+          grouped.get(g).push(m);
+        }
+        document.getElementById("panel-overview").innerHTML = Array.from(grouped.entries())
+          .map(([gName, list]) => `<div>
+            <h2 class="mb-3 text-sm font-bold text-stone-900">${esc(gName)}</h2>
+            <div class="grid gap-4 md:grid-cols-2">
+              ${list
+                .map((m) => {
+                  const sm = stStyles[m.latest_status || "unknown"];
+                  return `<div class="rounded-2xl bg-white p-5 shadow-xs ring-1 ring-stone-200/80">
+                    <div class="flex items-start justify-between gap-2">
+                      <h3 class="text-sm font-bold text-stone-900">${esc(m.name)}</h3>
+                      <span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${sm.badge}"><span class="h-1.5 w-1.5 rounded-full ${sm.dot}"></span>${sm.label}</span>
+                    </div>
+                    <div class="mt-4">${buildBars(m)}</div>
+                    <div class="mt-3 flex justify-between font-mono text-[11px] text-stone-500">
+                      <span>SLA ${fmtPct(m.uptime_pct_90d ?? m.uptime_pct_24h)}</span>
+                      <span>p95 ${m.latency_p95_ms ?? "-"}ms</span>
+                    </div>
+                  </div>`;
+                })
+                .join("")}
+            </div>
+          </div>`)
+          .join("");
+
+        document.getElementById("panel-incidents").innerHTML = incidents.length === 0
+          ? `<div class="rounded-2xl bg-white p-6 text-sm text-stone-500 ring-1 ring-stone-200/80">No incidents recorded.</div>`
+          : `<div class="grid gap-4 md:grid-cols-2">${incidents
+              .map((inc) => `<article class="flex flex-col justify-between rounded-2xl bg-white p-5 shadow-xs ring-1 ring-stone-200/80">
+                <div>
+                  <div class="flex justify-between font-mono text-xs text-stone-500"><span>#${inc.id}</span><span class="uppercase">${esc(inc.state)}</span></div>
+                  <h3 class="mt-2 text-base font-bold text-stone-900">${esc(inc.title || inc.monitor_name)}</h3>
+                  <p class="mt-1 text-xs text-stone-500">${esc(inc.postmortem?.summary || inc.last_error || "Probe incident")}</p>
+                </div>
+                <div class="mt-4 flex justify-between border-t border-stone-100 pt-3 text-xs">
+                  <button type="button" data-drawer="${inc.id}" class="font-semibold text-stone-900 hover:underline">Open Drawer</button>
+                  <a href="/incidents/${inc.id}" class="text-stone-500 hover:text-stone-900">Full Page →</a>
+                </div>
+              </article>`)
+              .join("")}</div>`;
+
+        const maints = snap.maintenances || [];
+        document.getElementById("panel-maintenance").innerHTML = maints.length === 0
+          ? `<div class="rounded-2xl bg-white p-6 text-sm text-stone-500 ring-1 ring-stone-200/80">No maintenance windows scheduled.</div>`
+          : maints
+              .map((m) => `<div class="rounded-2xl bg-white p-6 shadow-xs ring-1 ring-stone-200/80 mb-4">
+                <div class="flex flex-wrap justify-between font-mono text-xs text-stone-500"><span class="uppercase">${esc(m.status)}</span><span>${fmtUtc(m.scheduled_start)} → ${fmtUtc(m.scheduled_end)}</span></div>
+                <h3 class="mt-2 text-base font-bold text-stone-900">${esc(m.title)}</h3>
+                <p class="mt-1 text-sm text-stone-500">${esc(m.description)}</p>
+              </div>`)
+              .join("");
+
+        document.querySelectorAll("[data-drawer]").forEach((b) => b.addEventListener("click", () => openDrawer(Number(b.dataset.drawer))));
+        const tip = document.getElementById("lwTooltip");
+        document.querySelectorAll("[data-bar]").forEach((bar) => {
+          bar.addEventListener("mouseenter", () => {
+            tip.textContent = `${bar.dataset.date} · ${bar.dataset.pct}% uptime`;
+            tip.classList.remove("hidden");
+            const r = bar.getBoundingClientRect();
+            const tr = tip.getBoundingClientRect();
+            tip.style.left = Math.max(8, Math.min(window.innerWidth - tr.width - 8, r.left + r.width / 2 - tr.width / 2)) + "px";
+            tip.style.top = (r.top - tr.height - 8 < 8 ? r.bottom + 8 : r.top - tr.height - 8) + "px";
+          });
+          bar.addEventListener("mouseleave", () => tip.classList.add("hidden"));
+        });
+      }
+
+      document.getElementById("jumpSubBtn").addEventListener("click", () => setView("subscribe"));
+
+      function wireSub(fId, fbId, fixedKind, withIncident) {
+        const form = document.getElementById(fId);
+        const fb = document.getElementById(fbId);
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const payload = { kind: fixedKind || fd.get("kind"), target: String(fd.get("target") || "").trim() };
+          if (withIncident && activeIncForDrawer) payload.incident_id = activeIncForDrawer;
+          const res = await fetch("/public/v1/subscribe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+          const body = await res.json();
+          fb.classList.remove("hidden");
+          fb.className = res.ok
+            ? "mt-3 rounded-xl bg-emerald-50 px-3 py-2 text-xs text-emerald-800"
+            : "mt-3 rounded-xl bg-rose-50 px-3 py-2 text-xs text-rose-700";
+          fb.textContent = res.ok ? body.message || "Subscribed" : body.error || "Failed";
+          if (res.ok) form.reset();
+        });
+      }
+      wireSub("bentoEmail", "bentoEmailFb", "email", false);
+      wireSub("bentoHook", "bentoHookFb", null, false);
+      wireSub("drawerSubForm", "drawerSubFb", "email", true);
+
+      async function load() {
+        const res = await fetch("/public/v1/status.json");
+        if (res.ok) render(await res.json());
+      }
+      load();
+      setInterval(load, 30000);
+    })();
+  </script>
+</body>
+</html>

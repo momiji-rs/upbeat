@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>__UPBEAT_TITLE__</title>
+  <link rel="stylesheet" href="/status.css" />
+</head>
+<body class="min-h-screen bg-[#090B10] text-slate-100 font-sans antialiased selection:bg-cyan-500/30">
+  <script id="upbeat-config" type="application/json">__UPBEAT_CONFIG__</script>
+  <div id="edgeFailoverBanner" class="hidden border-b border-rose-500/40 bg-rose-600 px-4 py-2 text-center font-mono text-xs text-white"></div>
+
+  <header class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 border-b border-[#1E2536] px-4 py-5 sm:px-6">
+    <div class="flex items-center gap-3">
+      <div id="brandLogo" class="flex h-10 w-10 items-center justify-center rounded-xl border border-cyan-400/30 bg-cyan-500/10 font-mono text-sm font-bold text-cyan-300">UP</div>
+      <div>
+        <div class="flex items-center gap-2">
+          <h1 id="brandTitle" class="text-lg font-bold tracking-tight text-white">Telemetry Status</h1>
+          <span id="brandDomain" class="hidden rounded border border-[#1E2536] bg-[#11151F] px-2 py-0.5 font-mono text-[11px] text-slate-400"></span>
+        </div>
+        <p id="brandDesc" class="text-xs text-slate-400">Real-time service telemetry &amp; incident ledger</p>
+      </div>
+    </div>
+    <div class="flex items-center gap-2 font-mono text-xs">
+      <span id="utcClock" class="hidden rounded border border-[#1E2536] bg-[#11151F] px-2.5 py-1.5 text-slate-400 sm:inline"></span>
+      <a href="/public/v1/status.json" class="rounded-lg border border-[#1E2536] bg-[#11151F] px-3 py-1.5 text-slate-300 hover:border-cyan-400/40 hover:text-cyan-300">JSON</a>
+      <a href="/rss.xml" class="rounded-lg border border-[#1E2536] bg-[#11151F] px-3 py-1.5 text-slate-300 hover:border-cyan-400/40 hover:text-cyan-300">RSS</a>
+    </div>
+  </header>
+
+  <main class="mx-auto max-w-7xl px-4 py-6 pb-20 sm:px-6">
+    <section id="kpiStrip" class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4"></section>
+
+    <div class="mt-6 grid gap-6 lg:grid-cols-12">
+      <div class="space-y-6 lg:col-span-8">
+        <div id="activeIncBanner" class="hidden space-y-3"></div>
+        <section id="servicesPanel" class="space-y-4"></section>
+        <section class="rounded-xl border border-[#1E2536] bg-[#11151F] p-5">
+          <div class="flex items-center justify-between border-b border-[#1E2536] pb-3">
+            <h2 class="text-sm font-semibold text-white">Incident Timeline Feed</h2>
+            <span class="font-mono text-[11px] text-slate-400">Newest first</span>
+          </div>
+          <div id="incidentFeed" class="mt-4 space-y-3"></div>
+        </section>
+      </div>
+
+      <aside class="space-y-5 lg:col-span-4">
+        <div class="space-y-5 lg:sticky lg:top-6">
+          <section class="rounded-xl border border-[#1E2536] bg-[#11151F] p-5">
+            <div class="flex items-center justify-between">
+              <h2 class="text-sm font-semibold text-white">Alert Subscriptions</h2>
+              <span class="rounded bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] text-cyan-300">LIVE</span>
+            </div>
+            <div class="mt-3 grid grid-cols-3 gap-1 rounded-lg bg-[#090B10] p-1 font-mono text-[11px]">
+              <button type="button" data-side-tab="email" class="side-tab rounded py-1 transition">Email</button>
+              <button type="button" data-side-tab="webhook" class="side-tab rounded py-1 transition">Webhook</button>
+              <button type="button" data-side-tab="feeds" class="side-tab rounded py-1 transition">Feeds</button>
+            </div>
+            <div id="side-panel-email" class="side-panel mt-3">
+              <form id="sideFormEmail" class="space-y-2.5">
+                <input type="email" name="target" required placeholder="sre-alerts@company.com" class="w-full rounded-lg border border-[#1E2536] bg-[#090B10] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-400" />
+                <button type="submit" class="w-full rounded-lg bg-cyan-400 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-300">Subscribe via Email</button>
+              </form>
+              <div id="sideFeedbackEmail" class="mt-2.5 hidden"></div>
+            </div>
+            <div id="side-panel-webhook" class="side-panel mt-3 hidden">
+              <form id="sideFormWebhook" class="space-y-2.5">
+                <select name="kind" class="w-full rounded-lg border border-[#1E2536] bg-[#090B10] px-3 py-1.5 font-mono text-xs text-slate-200">
+                  <option value="webhook">Signed HTTP Webhook</option>
+                  <option value="slack">Slack Incoming Webhook</option>
+                  <option value="discord">Discord Webhook</option>
+                </select>
+                <input type="url" name="target" required placeholder="https://ops.company.com/hooks" class="w-full rounded-lg border border-[#1E2536] bg-[#090B10] px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-cyan-400" />
+                <button type="submit" class="w-full rounded-lg bg-cyan-400 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-300">Register Endpoint</button>
+              </form>
+              <div id="sideFeedbackWebhook" class="mt-2.5 hidden"></div>
+            </div>
+            <div id="side-panel-feeds" class="side-panel mt-3 hidden space-y-2 font-mono text-[11px]">
+              <a href="/atom.xml" class="flex items-center justify-between rounded border border-[#1E2536] bg-[#090B10] px-2.5 py-2 hover:border-cyan-400/50"><span>Atom 1.0</span><span class="text-cyan-300">/atom.xml</span></a>
+              <a href="/rss.xml" class="flex items-center justify-between rounded border border-[#1E2536] bg-[#090B10] px-2.5 py-2 hover:border-cyan-400/50"><span>RSS 2.0</span><span class="text-cyan-300">/rss.xml</span></a>
+              <a href="/public/v1/status.json" class="flex items-center justify-between rounded border border-[#1E2536] bg-[#090B10] px-2.5 py-2 hover:border-cyan-400/50"><span>JSON API</span><span class="text-cyan-300">/public/v1/status.json</span></a>
+            </div>
+          </section>
+
+          <section class="rounded-xl border border-[#1E2536] bg-[#11151F] p-5">
+            <h2 class="text-sm font-semibold text-white">Scheduled Maintenance</h2>
+            <div id="sideMaint" class="mt-3 space-y-2.5 text-xs"></div>
+          </section>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <div id="lwTooltip" class="pointer-events-none fixed z-50 hidden rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white shadow-xl"></div>
+
+  <script>
+    (function () {
+      const cfg = JSON.parse(document.getElementById("upbeat-config").textContent || "{}");
+      if (cfg.title) {
+        document.title = cfg.title;
+        document.getElementById("brandTitle").textContent = cfg.title;
+      }
+      if (cfg.description) document.getElementById("brandDesc").textContent = cfg.description;
+      if (cfg.domain) {
+        const el = document.getElementById("brandDomain");
+        el.textContent = cfg.domain;
+        el.classList.remove("hidden");
+      }
+
+      function esc(s) {
+        return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+      }
+      function fmtUtc(iso) {
+        return iso ? String(iso).replace("T", " ").slice(0, 19) + " UTC" : "";
+      }
+      function fmtPct(v) {
+        return typeof v === "number" ? v.toFixed(2) + "%" : "n/a";
+      }
+      function sparklineSvg(pts, color) {
+        if (!pts || pts.length < 2) {
+          return `<span class="font-mono text-[10px] text-slate-500">collecting</span>`;
+        }
+        const min = Math.min(...pts);
+        const max = Math.max(...pts);
+        const span = Math.max(1, max - min);
+        const w = 96, h = 26, p = 2;
+        const coords = pts.map((v, i) => `${((i / (pts.length - 1)) * (w - p * 2) + p).toFixed(1)},${(h - p - ((v - min) / span) * (h - p * 2)).toFixed(1)}`);
+        return `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" class="overflow-visible"><polyline fill="none" stroke="${color}" stroke-width="1.75" points="${coords.join(" ")}"></polyline></svg>`;
+      }
+
+      function tickClock() {
+        document.getElementById("utcClock").textContent = new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
+      }
+      tickClock();
+      setInterval(tickClock, 1000);
+
+      const stTheme = {
+        up: { label: "OPERATIONAL", pill: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300", stroke: "#34d399" },
+        degraded: { label: "DEGRADED", pill: "border-amber-500/30 bg-amber-500/10 text-amber-300", stroke: "#fbbf24" },
+        down: { label: "OUTAGE", pill: "border-rose-500/40 bg-rose-500/15 text-rose-300", stroke: "#fb7185" },
+        unknown: { label: "PENDING", pill: "border-slate-700 bg-slate-800 text-slate-400", stroke: "#94a3b8" },
+      };
+
+      function buildBars(m) {
+        const buckets = m.daily_history && m.daily_history.length > 0 ? m.daily_history : null;
+        if (!buckets) {
+          const cls = m.latest_status === "up" ? "bg-emerald-500/85" : m.latest_status === "down" ? "bg-rose-500" : "bg-slate-700";
+          return `<div class="flex items-end gap-[2px]"><span class="h-5 flex-1 rounded-[2px] ${cls}"></span></div>`;
+        }
+        return `<div class="flex items-end gap-[2px]">${buckets
+          .map((b) => {
+            const st = b.down_checks > 0 ? "down" : b.degraded_checks > 0 ? "degraded" : "up";
+            const cls = st === "up" ? "bg-emerald-500/85 hover:bg-emerald-400" : st === "degraded" ? "bg-amber-400 hover:bg-amber-300" : "bg-rose-500 hover:bg-rose-400";
+            const pct = b.total_checks > 0 ? (((b.up_checks + b.degraded_checks) / b.total_checks) * 100).toFixed(2) : "100.00";
+            return `<span data-bar data-date="${esc(String(b.bucket_start).slice(0, 10))}" data-pct="${pct}" data-checks="${b.total_checks}" class="h-5 flex-1 min-w-[3px] rounded-[2px] cursor-pointer ${cls}"></span>`;
+          })
+          .join("")}</div>`;
+      }
+
+      function render(snap) {
+        const edgeBanner = document.getElementById("edgeFailoverBanner");
+        if (snap.core_down) {
+          edgeBanner.textContent = `CORE UNREACHABLE SINCE ${fmtUtc(snap.core_down_since)} — EDGE WATCHDOG FAILOVER ACTIVE`;
+          edgeBanner.classList.remove("hidden");
+        } else {
+          edgeBanner.classList.add("hidden");
+        }
+
+        const monitors = snap.monitors || [];
+        const hasDown = monitors.some((m) => m.latest_status === "down");
+        const hasDeg = monitors.some((m) => m.latest_status === "degraded") || snap.open_incidents > 0;
+        const stateText = hasDown ? "Service Outage" : hasDeg ? "Partial Degradation" : "All Operational";
+        const stateColor = hasDown ? "text-rose-400" : hasDeg ? "text-amber-300" : "text-emerald-400";
+        const p95Max = monitors.reduce((acc, m) => Math.max(acc, m.latency_p95_ms || 0), 0);
+
+        document.getElementById("kpiStrip").innerHTML = `
+          <div class="rounded-xl border border-[#1E2536] bg-[#11151F] p-4">
+            <div class="font-mono text-[11px] uppercase text-slate-400">System State</div>
+            <div class="mt-1.5 text-lg font-bold ${stateColor}">${stateText}</div>
+            <div class="mt-1 font-mono text-[11px] text-slate-500">90d SLA: ${fmtPct(snap.overall_uptime_pct_90d)}</div>
+          </div>
+          <div class="rounded-xl border border-[#1E2536] bg-[#11151F] p-4">
+            <div class="font-mono text-[11px] uppercase text-slate-400">Peak 24h p95</div>
+            <div class="mt-1.5 font-mono text-lg font-bold text-white">${p95Max || "-"} ms</div>
+            <div class="mt-1 font-mono text-[11px] text-cyan-300">Region: ${esc(snap.region || "local")}</div>
+          </div>
+          <div class="rounded-xl border border-[#1E2536] bg-[#11151F] p-4">
+            <div class="font-mono text-[11px] uppercase text-slate-400">Active Incidents</div>
+            <div class="mt-1.5 font-mono text-lg font-bold text-white">${snap.open_incidents || 0}</div>
+            <div class="mt-1 font-mono text-[11px] text-slate-500">${monitors.length} monitored target(s)</div>
+          </div>
+          <div class="rounded-xl border border-emerald-500/25 bg-[#11151F] p-4">
+            <div class="flex items-center justify-between font-mono text-[11px] uppercase text-slate-400"><span>Delivery Mode</span><span class="text-emerald-300">${snap.edge ? "EDGE" : "CORE"}</span></div>
+            <div class="mt-1.5 font-mono text-lg font-bold text-white">${snap.edge ? "upbeat-edge" : "upbeat daemon"}</div>
+            <div class="mt-1 font-mono text-[11px] text-slate-400">${fmtUtc(snap.generated_at)}</div>
+          </div>
+        `;
+
+        const incidents = snap.incidents || [];
+        const active = incidents.filter((i) => i.state !== "resolved");
+        const bWrap = document.getElementById("activeIncBanner");
+        if (active.length === 0) {
+          bWrap.classList.add("hidden");
+        } else {
+          bWrap.classList.remove("hidden");
+          bWrap.innerHTML = active
+            .map((inc) => `<div class="rounded-xl border border-amber-500/40 bg-amber-950/25 p-4">
+              <div class="flex items-center justify-between"><span class="font-mono text-xs font-semibold text-amber-300">#${inc.id} · ${esc(inc.state)}</span><a href="/incidents/${inc.id}" class="font-mono text-xs text-cyan-300 hover:underline">Inspect RCA →</a></div>
+              <div class="mt-1.5 text-sm font-semibold text-white">${esc(inc.title || inc.monitor_name)}</div>
+              <p class="mt-1 text-xs text-slate-300">${esc((inc.updates || [])[0]?.body || inc.last_error || "Investigating")}</p>
+            </div>`)
+            .join("");
+        }
+
+        const grouped = new Map();
+        for (const m of monitors) {
+          const g = m.group || "Services";
+          if (!grouped.has(g)) grouped.set(g, []);
+          grouped.get(g).push(m);
+        }
+        document.getElementById("servicesPanel").innerHTML = Array.from(grouped.entries())
+          .map(([gName, list]) => `<div class="overflow-hidden rounded-xl border border-[#1E2536] bg-[#11151F]">
+            <div class="flex items-center justify-between border-b border-[#1E2536] bg-[#0D1018] px-5 py-3">
+              <h3 class="text-sm font-semibold text-white">${esc(gName)}</h3>
+              <span class="font-mono text-[11px] text-slate-500">${list.length} target(s)</span>
+            </div>
+            <div class="divide-y divide-[#1E2536]/80">
+              ${list
+                .map((m) => {
+                  const tm = stTheme[m.latest_status || "unknown"];
+                  return `<div class="px-5 py-4">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                      <div class="flex items-center gap-2">
+                        <span class="text-sm font-medium text-white">${esc(m.name)}</span>
+                        <span class="rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${tm.pill}">${tm.label}</span>
+                      </div>
+                      <div class="flex items-center gap-4">
+                        <div class="hidden sm:block">${sparklineSvg(m.hourly_sparkline, tm.stroke)}</div>
+                        <div class="text-right font-mono">
+                          <div class="text-xs font-semibold text-white">${fmtPct(m.uptime_pct_90d ?? m.uptime_pct_24h)}</div>
+                          <div class="text-[10px] text-slate-400">p95 ${m.latency_p95_ms ?? "-"}ms</div>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="mt-3">${buildBars(m)}</div>
+                  </div>`;
+                })
+                .join("")}
+            </div>
+          </div>`)
+          .join("");
+
+        document.getElementById("incidentFeed").innerHTML = incidents.length === 0
+          ? `<p class="text-xs text-slate-400">No recorded incidents.</p>`
+          : incidents
+              .slice(0, 12)
+              .map((inc) => `<div class="rounded-lg border border-[#1E2536] bg-[#0B0E16] p-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-2">
+                    <span class="font-mono text-xs text-cyan-300">#${inc.id}</span>
+                    <span class="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-200">${esc(inc.state)}</span>
+                    <span class="text-xs font-semibold text-white">${esc(inc.title || inc.monitor_name)}</span>
+                  </div>
+                  <a href="/incidents/${inc.id}" class="font-mono text-xs text-cyan-300 hover:underline">RCA →</a>
+                </div>
+                <div class="mt-2 font-mono text-[11px] text-slate-400">Opened: ${fmtUtc(inc.opened_at)}${inc.resolved_at ? ` · Resolved: ${fmtUtc(inc.resolved_at)}` : ""}</div>
+              </div>`)
+              .join("");
+
+        const maints = snap.maintenances || [];
+        document.getElementById("sideMaint").innerHTML = maints.length === 0
+          ? `<p class="text-slate-500">No scheduled maintenance windows.</p>`
+          : maints
+              .map((m) => `<div class="rounded-lg border border-[#1E2536] bg-[#090B10] p-3">
+                <div class="flex justify-between font-mono text-[10px] uppercase"><span class="text-cyan-300">${esc(m.status)}</span><span class="text-slate-500">${esc(m.id)}</span></div>
+                <div class="mt-1 font-medium text-slate-200">${esc(m.title)}</div>
+                <div class="mt-1 font-mono text-[10px] text-slate-500">${fmtUtc(m.scheduled_start)}</div>
+              </div>`)
+              .join("");
+
+        const tip = document.getElementById("lwTooltip");
+        document.querySelectorAll("[data-bar]").forEach((bar) => {
+          bar.addEventListener("mouseenter", () => {
+            tip.innerHTML = `<div class="font-mono text-[11px] text-slate-300">${esc(bar.dataset.date)}</div><div class="font-semibold">${esc(bar.dataset.pct)}% uptime · ${esc(bar.dataset.checks)} checks</div>`;
+            tip.classList.remove("hidden");
+            const r = bar.getBoundingClientRect();
+            const tr = tip.getBoundingClientRect();
+            tip.style.left = Math.max(8, Math.min(window.innerWidth - tr.width - 8, r.left + r.width / 2 - tr.width / 2)) + "px";
+            tip.style.top = (r.top - tr.height - 8 < 8 ? r.bottom + 8 : r.top - tr.height - 8) + "px";
+          });
+          bar.addEventListener("mouseleave", () => tip.classList.add("hidden"));
+        });
+      }
+
+      function setSideTab(tab) {
+        document.querySelectorAll(".side-tab").forEach((b) => {
+          const active = b.dataset.sideTab === tab;
+          b.className = active ? "side-tab rounded py-1 transition bg-[#11151F] text-cyan-300 font-semibold" : "side-tab rounded py-1 transition text-slate-400 hover:text-white";
+        });
+        document.querySelectorAll(".side-panel").forEach((p) => p.classList.toggle("hidden", p.id !== `side-panel-${tab}`));
+      }
+      document.querySelectorAll(".side-tab").forEach((b) => b.addEventListener("click", () => setSideTab(b.dataset.sideTab)));
+      setSideTab("email");
+
+      function wireForm(fId, fbId, fixedKind) {
+        const form = document.getElementById(fId);
+        const fb = document.getElementById(fbId);
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const res = await fetch("/public/v1/subscribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ kind: fixedKind || fd.get("kind"), target: String(fd.get("target") || "").trim() }),
+          });
+          const body = await res.json();
+          fb.classList.remove("hidden");
+          fb.className = res.ok
+            ? "mt-2.5 rounded border border-emerald-500/30 bg-emerald-500/10 p-2 text-xs text-emerald-300"
+            : "mt-2.5 rounded border border-rose-500/30 bg-rose-500/10 p-2 text-xs text-rose-300";
+          fb.textContent = res.ok ? body.message || "Subscribed" : body.error || "Failed";
+          if (res.ok) form.reset();
+        });
+      }
+      wireForm("sideFormEmail", "sideFeedbackEmail", "email");
+      wireForm("sideFormWebhook", "sideFeedbackWebhook", null);
+
+      async function load() {
+        const res = await fetch("/public/v1/status.json");
+        if (res.ok) render(await res.json());
+      }
+      load();
+      setInterval(load, 30000);
+    })();
+  </script>
+</body>
+</html>

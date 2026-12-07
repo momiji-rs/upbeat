@@ -64,6 +64,9 @@ pub use notify::{Notifier, NotifierWorker, sign_webhook_payload};
 pub use probe::Prober;
 pub use scheduler::{Scheduler, SchedulerConfig, SchedulerHandle};
 pub use storage::Storage;
-pub use ui::{render_status_page, render_svg_badge};
+pub use ui::{
+    render_atom_feed, render_incident_page, render_rss_feed, render_status_css, render_status_page,
+    render_status_page_for, render_subscription_notice_html, render_svg_badge,
+};
 pub use watchdog::{RetentionWorker, WatchdogClient, WatchdogSender};
 pub use writer::StorageWriter;

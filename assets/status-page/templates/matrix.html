@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>__UPBEAT_TITLE__</title>
+  <link rel="stylesheet" href="/status.css" />
+</head>
+<body class="min-h-screen bg-white text-zinc-950 font-sans antialiased selection:bg-zinc-900 selection:text-white">
+  <script id="upbeat-config" type="application/json">__UPBEAT_CONFIG__</script>
+  <div id="edgeFailoverBanner" class="hidden border-b border-rose-800 bg-rose-600 px-4 py-2 text-center font-mono text-xs text-white"></div>
+
+  <div class="border-b border-zinc-900 bg-zinc-950 text-white">
+    <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 font-mono text-xs sm:px-6">
+      <span id="tickerStatus" class="font-semibold uppercase">STATUS // LOADING</span>
+      <span id="brandDomain" class="text-zinc-400"></span>
+    </div>
+  </div>
+
+  <header class="border-b border-zinc-300 bg-zinc-50/70">
+    <div class="mx-auto grid max-w-6xl gap-6 px-4 py-8 sm:px-6 md:grid-cols-12 md:items-end">
+      <div class="md:col-span-8">
+        <div class="font-mono text-xs uppercase tracking-widest text-zinc-500">PUBLIC RELIABILITY MATRIX</div>
+        <h1 id="brandTitle" class="mt-2 text-3xl font-bold tracking-tight text-zinc-950 sm:text-4xl">Status</h1>
+        <p id="brandDesc" class="mt-2 text-sm text-zinc-600">Real-time service status and incident history</p>
+      </div>
+      <div class="grid grid-cols-3 border border-zinc-900 bg-white font-mono text-xs md:col-span-4">
+        <div class="border-r border-zinc-900 p-3"><div class="text-[10px] uppercase text-zinc-500">90D SLA</div><div id="kpiSla" class="mt-1 text-base font-semibold">-</div></div>
+        <div class="border-r border-zinc-900 p-3"><div class="text-[10px] uppercase text-zinc-500">INCIDENTS</div><div id="kpiInc" class="mt-1 text-base font-semibold">-</div></div>
+        <div class="p-3"><div class="text-[10px] uppercase text-zinc-500">REGION</div><div id="kpiReg" class="mt-1 text-base font-semibold">-</div></div>
+      </div>
+    </div>
+  </header>
+
+  <main class="mx-auto max-w-6xl px-4 py-8 sm:px-6">
+    <section class="border border-zinc-900 bg-white">
+      <div class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-900 bg-zinc-100/80 px-4 py-3">
+        <div id="groupFilters" class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]"></div>
+        <input id="serviceSearch" type="search" placeholder="Filter services..." class="w-60 border border-zinc-400 bg-white px-2.5 py-1.5 font-mono text-xs outline-none focus:border-zinc-950" />
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full border-collapse text-left">
+          <thead>
+            <tr class="border-b border-zinc-900 bg-zinc-50 font-mono text-[11px] uppercase tracking-wider text-zinc-600">
+              <th class="px-4 py-2.5">Component / Group</th>
+              <th class="min-w-[200px] px-3 py-2.5">History</th>
+              <th class="px-3 py-2.5 text-right">90d SLA</th>
+              <th class="px-3 py-2.5 text-right">p95</th>
+              <th class="px-4 py-2.5 text-right">Status</th>
+            </tr>
+          </thead>
+          <tbody id="matrixBody" class="divide-y divide-zinc-200 text-xs"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="mt-8 grid gap-6 lg:grid-cols-12">
+      <div class="border border-zinc-900 bg-white lg:col-span-7">
+        <div class="border-b border-zinc-900 bg-zinc-950 px-4 py-3 font-mono text-xs font-semibold uppercase tracking-wider text-white">Incident &amp; Maintenance Ledger</div>
+        <div id="ledgerBody" class="divide-y divide-zinc-200"></div>
+      </div>
+
+      <div class="border border-zinc-900 bg-white lg:col-span-5">
+        <div class="border-b border-zinc-900 bg-zinc-100 px-4 py-3 font-mono text-xs font-semibold uppercase tracking-wider">Subscribe // Email &amp; Webhooks</div>
+        <div class="space-y-5 p-4">
+          <form id="mEmailForm" class="space-y-2">
+            <div class="font-mono text-[11px] uppercase text-zinc-500">01. Email</div>
+            <div class="flex gap-2">
+              <input type="email" name="target" required placeholder="noc@enterprise.io" class="flex-1 border border-zinc-400 px-2.5 py-2 font-mono text-xs outline-none focus:border-zinc-950" />
+              <button type="submit" class="border border-zinc-900 bg-zinc-950 px-3.5 py-2 font-mono text-xs font-semibold text-white">SUB</button>
+            </div>
+            <div id="mEmailFb" class="hidden"></div>
+          </form>
+          <form id="mHookForm" class="space-y-2 border-t border-zinc-200 pt-4">
+            <div class="font-mono text-[11px] uppercase text-zinc-500">02. Webhook / Slack / Discord</div>
+            <select name="kind" class="w-full border border-zinc-400 px-2.5 py-1.5 font-mono text-xs">
+              <option value="webhook">Signed HTTP Webhook</option>
+              <option value="slack">Slack Webhook</option>
+              <option value="discord">Discord Webhook</option>
+            </select>
+            <div class="flex gap-2">
+              <input type="url" name="target" required placeholder="https://..." class="flex-1 border border-zinc-400 px-2.5 py-2 font-mono text-xs outline-none focus:border-zinc-950" />
+              <button type="submit" class="border border-zinc-900 bg-white px-3.5 py-2 font-mono text-xs font-semibold text-zinc-950 hover:bg-zinc-100">ADD</button>
+            </div>
+            <div id="mHookFb" class="hidden"></div>
+          </form>
+          <div class="space-y-1.5 border-t border-zinc-200 pt-4 font-mono text-[11px]">
+            <a href="/public/v1/status.json" class="flex justify-between border border-zinc-200 px-2.5 py-1.5 hover:bg-zinc-50"><span>GET /public/v1/status.json</span><span>JSON</span></a>
+            <a href="/rss.xml" class="flex justify-between border border-zinc-200 px-2.5 py-1.5 hover:bg-zinc-50"><span>GET /rss.xml</span><span>RSS</span></a>
+            <a href="/atom.xml" class="flex justify-between border border-zinc-200 px-2.5 py-1.5 hover:bg-zinc-50"><span>GET /atom.xml</span><span>ATOM</span></a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="lwTooltip" class="pointer-events-none fixed z-50 hidden border border-zinc-900 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-white"></div>
+
+  <script>
+    (function () {
+      const cfg = JSON.parse(document.getElementById("upbeat-config").textContent || "{}");
+      if (cfg.title) { document.title = cfg.title; document.getElementById("brandTitle").textContent = cfg.title; }
+      if (cfg.description) document.getElementById("brandDesc").textContent = cfg.description;
+      if (cfg.domain) document.getElementById("brandDomain").textContent = cfg.domain;
+
+      let latestSnap = null;
+      let activeGroup = "all";
+      let query = "";
+
+      function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+      function fmtPct(v) { return typeof v === "number" ? v.toFixed(2) + "%" : "n/a"; }
+      function fmtUtc(iso) { return iso ? String(iso).replace("T", " ").slice(0, 19) + " UTC" : ""; }
+
+      const stBadge = {
+        up: { label: "UP", cls: "border-emerald-700 bg-emerald-50 text-emerald-800" },
+        degraded: { label: "DEGRADED", cls: "border-amber-700 bg-amber-50 text-amber-900" },
+        down: { label: "DOWN", cls: "border-rose-700 bg-rose-50 text-rose-800" },
+        unknown: { label: "PENDING", cls: "border-zinc-400 bg-zinc-100 text-zinc-700" },
+      };
+
+      function buildBars(m) {
+        const buckets = m.daily_history && m.daily_history.length > 0 ? m.daily_history : null;
+        if (!buckets) {
+          const cls = m.latest_status === "up" ? "bg-emerald-600" : m.latest_status === "down" ? "bg-rose-600" : "bg-zinc-300";
+          return `<div class="flex items-end gap-[1px]"><span class="h-4 flex-1 ${cls}"></span></div>`;
+        }
+        return `<div class="flex items-end gap-[1px]">${buckets
+          .map((b) => {
+            const st = b.down_checks > 0 ? "down" : b.degraded_checks > 0 ? "degraded" : "up";
+            const cls = st === "up" ? "bg-emerald-600 hover:bg-emerald-500" : st === "degraded" ? "bg-amber-500 hover:bg-amber-400" : "bg-rose-600 hover:bg-rose-500";
+            const pct = b.total_checks > 0 ? (((b.up_checks + b.degraded_checks) / b.total_checks) * 100).toFixed(2) : "100.00";
+            return `<span data-bar data-date="${esc(String(b.bucket_start).slice(0, 10))}" data-pct="${pct}" class="h-4 flex-1 min-w-[2px] cursor-pointer ${cls}"></span>`;
+          })
+          .join("")}</div>`;
+      }
+
+      function render(snap) {
+        latestSnap = snap;
+        const eb = document.getElementById("edgeFailoverBanner");
+        if (snap.core_down) { eb.textContent = `CORE UNREACHABLE SINCE ${fmtUtc(snap.core_down_since)} — EDGE FAILOVER`; eb.classList.remove("hidden"); } else { eb.classList.add("hidden"); }
+
+        const monitors = snap.monitors || [];
+        const hasDown = monitors.some((m) => m.latest_status === "down");
+        const hasDeg = monitors.some((m) => m.latest_status === "degraded") || snap.open_incidents > 0;
+        document.getElementById("tickerStatus").textContent = hasDown ? "STATUS // OUTAGE" : hasDeg ? "STATUS // DEGRADED" : "STATUS // OPERATIONAL";
+        document.getElementById("kpiSla").textContent = fmtPct(snap.overall_uptime_pct_90d);
+        document.getElementById("kpiInc").textContent = String(snap.open_incidents || 0);
+        document.getElementById("kpiReg").textContent = String(snap.region || "local").toUpperCase();
+
+        const groups = Array.from(new Set(monitors.map((m) => m.group || "Services")));
+        const filterBtns = [{ id: "all", label: `ALL (${monitors.length})` }, ...groups.map((g) => ({ id: g, label: g.toUpperCase() }))];
+        document.getElementById("groupFilters").innerHTML = filterBtns
+          .map((fb) => `<button type="button" data-fg="${esc(fb.id)}" class="border px-2.5 py-1 transition ${fb.id === activeGroup ? "border-zinc-950 bg-zinc-950 text-white" : "border-zinc-400 bg-white text-zinc-700 hover:border-zinc-950"}">${esc(fb.label)}</button>`)
+          .join("");
+
+        const q = query.trim().toLowerCase();
+        const filtered = monitors.filter((m) => {
+          const g = m.group || "Services";
+          if (activeGroup !== "all" && g !== activeGroup) return false;
+          if (!q) return true;
+          return m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q) || g.toLowerCase().includes(q);
+        });
+
+        document.getElementById("matrixBody").innerHTML = filtered.length === 0
+          ? `<tr><td colspan="5" class="px-4 py-8 text-center font-mono text-xs text-zinc-500">No services found.</td></tr>`
+          : filtered
+              .map((m) => {
+                const sb = stBadge[m.latest_status || "unknown"];
+                return `<tr class="hover:bg-zinc-50">
+                  <td class="px-4 py-3"><div class="font-semibold text-zinc-950">${esc(m.name)}</div><div class="font-mono text-[10px] uppercase text-zinc-500">${esc(m.group || "Services")}</div></td>
+                  <td class="px-3 py-3">${buildBars(m)}</td>
+                  <td class="px-3 py-3 text-right font-mono">${fmtPct(m.uptime_pct_90d ?? m.uptime_pct_24h)}</td>
+                  <td class="px-3 py-3 text-right font-mono text-zinc-600">${m.latency_p95_ms ?? "-"}ms</td>
+                  <td class="px-4 py-3 text-right"><span class="inline-block border px-2 py-0.5 font-mono text-[10px] font-semibold ${sb.cls}">${sb.label}</span></td>
+                </tr>`;
+              })
+              .join("");
+
+        const incidents = snap.incidents || [];
+        const maints = snap.maintenances || [];
+        const incHtml = incidents
+          .slice(0, 10)
+          .map((inc) => `<div class="p-4">
+            <div class="flex items-center justify-between font-mono text-xs"><span class="font-semibold">#${inc.id} · ${esc(inc.state).toUpperCase()}</span><a href="/incidents/${inc.id}" class="underline">DETAILS →</a></div>
+            <div class="mt-1 text-sm font-semibold">${esc(inc.title || inc.monitor_name)}</div>
+            <div class="mt-0.5 text-xs text-zinc-600">${esc(inc.last_error || inc.postmortem?.summary || fmtUtc(inc.opened_at))}</div>
+          </div>`)
+          .join("");
+        const mHtml = maints
+          .map((m) => `<div class="bg-zinc-50/70 p-4 text-xs"><div class="font-mono font-semibold uppercase">[MAINT · ${esc(m.status)}] ${esc(m.id)}</div><div class="mt-1 font-semibold">${esc(m.title)}</div><div class="mt-0.5 text-zinc-600">${fmtUtc(m.scheduled_start)} — ${esc(m.description)}</div></div>`)
+          .join("");
+        document.getElementById("ledgerBody").innerHTML = incHtml + mHtml || `<div class="p-6 text-xs text-zinc-500">No ledger entries.</div>`;
+
+        document.querySelectorAll("[data-fg]").forEach((b) =>
+          b.addEventListener("click", () => {
+            activeGroup = b.dataset.fg;
+            render(latestSnap);
+          })
+        );
+        const tip = document.getElementById("lwTooltip");
+        document.querySelectorAll("[data-bar]").forEach((bar) => {
+          bar.addEventListener("mouseenter", () => {
+            tip.textContent = `${bar.dataset.date} // ${bar.dataset.pct}%`;
+            tip.classList.remove("hidden");
+            const r = bar.getBoundingClientRect();
+            const tr = tip.getBoundingClientRect();
+            tip.style.left = Math.max(8, Math.min(window.innerWidth - tr.width - 8, r.left + r.width / 2 - tr.width / 2)) + "px";
+            tip.style.top = (r.top - tr.height - 8 < 8 ? r.bottom + 8 : r.top - tr.height - 8) + "px";
+          });
+          bar.addEventListener("mouseleave", () => tip.classList.add("hidden"));
+        });
+      }
+
+      document.getElementById("serviceSearch").addEventListener("input", (e) => {
+        query = e.target.value;
+        if (latestSnap) render(latestSnap);
+      });
+
+      function wire(fId, fbId, fixedKind) {
+        const form = document.getElementById(fId);
+        const fb = document.getElementById(fbId);
+        form.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(form);
+          const res = await fetch("/public/v1/subscribe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: fixedKind || fd.get("kind"), target: String(fd.get("target") || "").trim() }) });
+          const body = await res.json();
+          fb.classList.remove("hidden");
+          fb.className = res.ok ? "mt-2 border border-emerald-700 bg-emerald-50 p-2 font-mono text-xs text-emerald-900" : "mt-2 border border-rose-700 bg-rose-50 p-2 font-mono text-xs text-rose-900";
+          fb.textContent = res.ok ? body.message || "OK" : body.error || "ERROR";
+          if (res.ok) form.reset();
+        });
+      }
+      wire("mEmailForm", "mEmailFb", "email");
+      wire("mHookForm", "mHookFb", null);
+
+      async function load() {
+        const res = await fetch("/public/v1/status.json");
+        if (res.ok) render(await res.json());
+      }
+      load();
+      setInterval(load, 30000);
+    })();
+  </script>
+</body>
+</html>

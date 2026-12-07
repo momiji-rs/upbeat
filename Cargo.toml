@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/momiji-rs/upbeat"
 homepage = "https://github.com/momiji-rs/upbeat"
 readme = "README.md"
-exclude = ["edge/", "deploy/", "Dockerfile"]
+exclude = ["edge/", "deploy/", "Dockerfile", "design/"]
 keywords = ["uptime", "monitoring", "sqlite", "cli", "agent"]
 categories = ["command-line-utilities", "network-programming", "web-programming"]
 

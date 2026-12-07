@@ -1,144 +1,241 @@
-//! Embedded Status Page HTML and shields.io-style SVG uptime badges.
+//! Embedded public Status Page presets (pre-compiled Tailwind CSS), RSS/Atom feeds, and SVG badges.
 
-use crate::model::ProbeStatus;
+use std::fmt::Write as _;
+use std::fs;
+use std::sync::LazyLock;
 
-const STATUS_PAGE_HTML: &str = r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>upbeat Status</title>
-  <style>
-    :root {
-      --bg: #0d1117;
-      --card: #161b22;
-      --border: #30363d;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --up: #2ea043;
-      --degraded: #d29922;
-      --down: #cf222e;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.5;
-    }
-    main { max-width: 920px; margin: 2rem auto; padding: 0 1rem; }
-    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1.5rem; gap: 1rem; flex-wrap: wrap; }
-    h1 { margin: 0; font-size: 1.5rem; }
-    .banner {
-      padding: 0.9rem 1.2rem;
-      border-radius: 8px;
-      background: var(--card);
-      border: 1px solid var(--border);
-      margin-bottom: 1.5rem;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 1rem; }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 1rem;
-    }
-    .row { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; }
-    .pill {
-      font-size: 0.75rem;
-      font-weight: 600;
-      padding: 0.15rem 0.55rem;
-      border-radius: 999px;
-      text-transform: uppercase;
-    }
-    .up { background: rgba(46,160,67,0.2); color: #3fb950; }
-    .degraded { background: rgba(210,153,34,0.2); color: #e3b341; }
-    .down { background: rgba(207,34,46,0.2); color: #f85149; }
-    .unknown { background: rgba(139,148,158,0.2); color: var(--muted); }
-    .meta { color: var(--muted); font-size: 0.85rem; margin-top: 0.5rem; }
-    h2 { font-size: 1.1rem; margin: 2rem 0 0.75rem; }
-    .incident { background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--down); border-radius: 6px; padding: 0.75rem 1rem; margin-bottom: 0.6rem; }
-  </style>
-</head>
-<body>
-  <main>
-    <header>
-      <h1>upbeat Status</h1>
-      <span id="updated" class="meta">Loading...</span>
-    </header>
-    <section class="banner">
-      <strong id="overall">Checking services...</strong>
-      <span id="counts" class="meta"></span>
-    </section>
-    <section id="monitors" class="grid"></section>
-    <h2>Active Incidents</h2>
-    <section id="incidents"><p class="meta">None</p></section>
-  </main>
-  <script>
-    async function refresh() {
-      const token = sessionStorage.getItem("upbeat_token");
-      const headers = token ? { Authorization: "Bearer " + token } : {};
-      try {
-        const [ovRes, incRes] = await Promise.all([
-          fetch("/api/v1/overview?window_hours=24", { headers }),
-          fetch("/api/v1/incidents", { headers }),
-        ]);
-        if (ovRes.status === 401) {
-          document.getElementById("overall").textContent = "API authentication enabled (set sessionStorage.upbeat_token for private view)";
-          return;
-        }
-        const ov = await ovRes.json();
-        const incs = await incRes.json();
-        document.getElementById("updated").textContent = "Updated " + new Date().toLocaleTimeString();
-        document.getElementById("overall").textContent = ov.open_incidents === 0
-          ? "All Systems Operational"
-          : ov.open_incidents + " Active Incident(s)";
-        document.getElementById("counts").textContent = ov.monitor_count + " monitor(s)";
+use serde_json::json;
 
-        const monEl = document.getElementById("monitors");
-        monEl.innerHTML = ov.monitors.map(m => {
-          const st = m.latest_status || "unknown";
-          const pct = m.uptime_pct != null ? m.uptime_pct.toFixed(2) + "%" : "n/a";
-          const lat = m.latest_latency_ms != null ? m.latest_latency_ms + "ms" : "-";
-          return `<div class="card">
-            <div class="row"><strong>${escapeHtml(m.name)}</strong><span class="pill ${st}">${st}</span></div>
-            <div class="meta">24h uptime: ${pct} &middot; latency: ${lat}</div>
-          </div>`;
-        }).join("");
+use crate::config::StatusPageConfig;
+use crate::model::{IncidentState, ProbeStatus, PublicStatusSnapshot, StatusPageTemplate};
 
-        const incEl = document.getElementById("incidents");
-        incEl.innerHTML = incs.length === 0
-          ? '<p class="meta">No active incidents</p>'
-          : incs.map(i => `<div class="incident"><strong>#${i.id} ${escapeHtml(i.monitor_id)}</strong> (${i.state}) &mdash; ${escapeHtml(i.last_error || "check failed")}</div>`).join("");
-      } catch (e) {
-        document.getElementById("overall").textContent = "Unable to reach upbeat API";
-      }
-    }
-    function escapeHtml(s) {
-      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-    }
-    refresh();
-    try {
-      const es = new EventSource("/api/v1/events/stream");
-      es.onmessage = () => refresh();
-      es.addEventListener("check_passed", refresh);
-      es.addEventListener("check_failed", refresh);
-      es.addEventListener("incident_opened", refresh);
-      es.addEventListener("incident_resolved", refresh);
-    } catch (_) {}
-  </script>
-</body>
-</html>
-"#;
+const STATUS_CSS: &str = include_str!("../assets/status-page/status.css");
+const EDITORIAL_HTML: &str = include_str!("../assets/status-page/templates/editorial.html");
+const TELEMETRY_HTML: &str = include_str!("../assets/status-page/templates/telemetry.html");
+const BENTO_HTML: &str = include_str!("../assets/status-page/templates/bento.html");
+const MATRIX_HTML: &str = include_str!("../assets/status-page/templates/matrix.html");
+const INCIDENT_HTML: &str = include_str!("../assets/status-page/templates/incident.html");
 
-/// Returns the embedded single-file HTML/CSS/JS status page.
+/// Returns the pre-compiled minified Tailwind CSS stylesheet shared across all built-in templates.
 #[must_use]
-pub const fn render_status_page() -> &'static str {
-    STATUS_PAGE_HTML
+pub const fn render_status_css() -> &'static str {
+    STATUS_CSS
+}
+
+static DEFAULT_STATUS_PAGE: LazyLock<String> =
+    LazyLock::new(|| render_status_page_for(&StatusPageConfig::default(), None));
+
+/// Returns the default embedded Editorial HTML status page (backward-compatible helper).
+#[must_use]
+pub fn render_status_page() -> &'static str {
+    DEFAULT_STATUS_PAGE.as_str()
+}
+
+/// Renders the configured status page template (or optional `template_override`) with injected branding JSON.
+#[must_use]
+pub fn render_status_page_for(
+    cfg: &StatusPageConfig,
+    template_override: Option<StatusPageTemplate>,
+) -> String {
+    if let Some(ref custom_path) = cfg.custom_html_path
+        && template_override.is_none()
+        && let Ok(custom) = fs::read_to_string(custom_path)
+    {
+        return inject_page_config(&custom, cfg, cfg.template);
+    }
+
+    let chosen = template_override.unwrap_or(cfg.template);
+    let raw = match chosen {
+        StatusPageTemplate::Editorial => EDITORIAL_HTML,
+        StatusPageTemplate::Telemetry => TELEMETRY_HTML,
+        StatusPageTemplate::Bento => BENTO_HTML,
+        StatusPageTemplate::Matrix => MATRIX_HTML,
+    };
+    inject_page_config(raw, cfg, chosen)
+}
+
+/// Renders the dedicated `/incidents/{id}` incident timeline & postmortem page with injected branding JSON.
+#[must_use]
+pub fn render_incident_page(cfg: &StatusPageConfig) -> String {
+    inject_page_config(INCIDENT_HTML, cfg, cfg.template)
+}
+
+/// Renders a simple standalone HTML confirmation / unsubscribe result page.
+#[must_use]
+pub fn render_subscription_notice_html(title: &str, message: &str, home_href: &str) -> String {
+    let esc_title = escape_xml(title);
+    let esc_msg = escape_xml(message);
+    let esc_href = escape_xml(home_href);
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"/>\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>\
+<title>{esc_title}</title><link rel=\"stylesheet\" href=\"/status.css\"/></head>\
+<body class=\"min-h-screen bg-slate-50 text-slate-900 font-sans flex items-center justify-center p-6\">\
+<div class=\"max-w-md w-full rounded-2xl border border-slate-200 bg-white p-6 shadow-xs\">\
+<h1 class=\"text-lg font-semibold\">{esc_title}</h1>\
+<p class=\"mt-2 text-sm text-slate-600\">{esc_msg}</p>\
+<a href=\"{esc_href}\" class=\"mt-5 inline-flex rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white\">Back to Status Page</a>\
+</div></body></html>"
+    )
+}
+
+/// Renders an RSS 2.0 XML feed of public incidents and maintenance windows.
+#[must_use]
+pub fn render_rss_feed(cfg: &StatusPageConfig, snapshot: &PublicStatusSnapshot) -> String {
+    let base_link = cfg
+        .domain
+        .as_deref()
+        .map(|d| format!("https://{d}"))
+        .unwrap_or_else(|| "/".to_owned());
+    let esc_title = escape_xml(&cfg.title);
+    let esc_desc = escape_xml(&cfg.description);
+    let esc_link = escape_xml(&base_link);
+    let build_date = snapshot.generated_at.to_rfc2822();
+
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<rss version=\"2.0\">\n\
+  <channel>\n\
+    <title>{esc_title}</title>\n\
+    <link>{esc_link}</link>\n\
+    <description>{esc_desc}</description>\n\
+    <lastBuildDate>{}</lastBuildDate>\n",
+        escape_xml(&build_date)
+    );
+
+    for inc in &snapshot.incidents {
+        let title = inc
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("[{}] {}", inc.state, inc.monitor_name));
+        let item_link = format!("{}/incidents/{}", base_link.trim_end_matches('/'), inc.id);
+        let desc = inc
+            .updates
+            .first()
+            .map(|u| u.body.as_str())
+            .or(inc.last_error.as_deref())
+            .unwrap_or("Monitor incident recorded");
+        let _ = writeln!(
+            xml,
+            "    <item>\n\
+      <title>{}</title>\n\
+      <link>{}</link>\n\
+      <guid isPermaLink=\"false\">incident-{}</guid>\n\
+      <pubDate>{}</pubDate>\n\
+      <description>{}</description>\n\
+    </item>",
+            escape_xml(&title),
+            escape_xml(&item_link),
+            inc.id,
+            escape_xml(&inc.opened_at.to_rfc2822()),
+            escape_xml(desc),
+        );
+    }
+
+    for m in &snapshot.maintenances {
+        let _ = writeln!(
+            xml,
+            "    <item>\n\
+      <title>[Maintenance: {}] {}</title>\n\
+      <link>{}</link>\n\
+      <guid isPermaLink=\"false\">maintenance-{}</guid>\n\
+      <pubDate>{}</pubDate>\n\
+      <description>{}</description>\n\
+    </item>",
+            escape_xml(m.status.as_str()),
+            escape_xml(&m.title),
+            esc_link,
+            escape_xml(&m.id),
+            escape_xml(&m.scheduled_start.to_rfc2822()),
+            escape_xml(&m.description),
+        );
+    }
+
+    xml.push_str("  </channel>\n</rss>\n");
+    xml
+}
+
+/// Renders an Atom 1.0 XML feed of public incidents and maintenance windows.
+#[must_use]
+pub fn render_atom_feed(cfg: &StatusPageConfig, snapshot: &PublicStatusSnapshot) -> String {
+    let base_link = cfg
+        .domain
+        .as_deref()
+        .map(|d| format!("https://{d}"))
+        .unwrap_or_else(|| "/".to_owned());
+    let esc_title = escape_xml(&cfg.title);
+    let esc_link = escape_xml(&base_link);
+    let updated = snapshot.generated_at.to_rfc3339();
+
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<feed xmlns=\"http://www.w3.org/2005/Atom\">\n\
+  <title>{esc_title}</title>\n\
+  <id>{esc_link}</id>\n\
+  <link href=\"{esc_link}\"/>\n\
+  <updated>{}</updated>\n",
+        escape_xml(&updated)
+    );
+
+    for inc in &snapshot.incidents {
+        let title = inc
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("[{}] {}", inc.state, inc.monitor_name));
+        let item_link = format!("{}/incidents/{}", base_link.trim_end_matches('/'), inc.id);
+        let summary = inc
+            .updates
+            .first()
+            .map(|u| u.body.as_str())
+            .or(inc.last_error.as_deref())
+            .unwrap_or(match inc.state {
+                IncidentState::Resolved => "Resolved",
+                _ => "Investigating",
+            });
+        let entry_updated = inc
+            .updates
+            .first()
+            .map(|u| u.created_at)
+            .or(inc.resolved_at)
+            .unwrap_or(inc.opened_at)
+            .to_rfc3339();
+        let _ = writeln!(
+            xml,
+            "  <entry>\n\
+    <title>{}</title>\n\
+    <id>urn:upbeat:incident:{}</id>\n\
+    <link href=\"{}\"/>\n\
+    <updated>{}</updated>\n\
+    <summary>{}</summary>\n\
+  </entry>",
+            escape_xml(&title),
+            inc.id,
+            escape_xml(&item_link),
+            escape_xml(&entry_updated),
+            escape_xml(summary),
+        );
+    }
+
+    for m in &snapshot.maintenances {
+        let _ = writeln!(
+            xml,
+            "  <entry>\n\
+    <title>[Maintenance] {}</title>\n\
+    <id>urn:upbeat:maintenance:{}</id>\n\
+    <link href=\"{}\"/>\n\
+    <updated>{}</updated>\n\
+    <summary>{}</summary>\n\
+  </entry>",
+            escape_xml(&m.title),
+            escape_xml(&m.id),
+            esc_link,
+            escape_xml(&m.updated_at.to_rfc3339()),
+            escape_xml(&m.description),
+        );
+    }
+
+    xml.push_str("</feed>\n");
+    xml
 }
 
 /// Renders a shields.io-style SVG badge summarizing a monitor's status and 24h uptime.
@@ -175,6 +272,25 @@ pub fn render_svg_badge(
 <g fill=\"#fff\" text-anchor=\"middle\" font-family=\"Verdana,Geneva,DejaVu Sans,sans-serif\" font-size=\"11\">\
 <text x=\"{left_x}\" y=\"14\">{esc_name}</text><text x=\"{right_x}\" y=\"14\">{esc_label}</text></g></svg>"
     )
+}
+
+fn inject_page_config(
+    template: &str,
+    cfg: &StatusPageConfig,
+    active_template: StatusPageTemplate,
+) -> String {
+    let payload = json!({
+        "title": cfg.title,
+        "domain": cfg.domain,
+        "description": cfg.description,
+        "support_url": cfg.support_url,
+        "logo_url": cfg.logo_url,
+        "template": active_template.as_str(),
+    });
+    let safe_json = payload.to_string().replace('<', "\\u003c");
+    template
+        .replace("__UPBEAT_TITLE__", &escape_xml(&cfg.title))
+        .replace("__UPBEAT_CONFIG__", &safe_json)
 }
 
 fn escape_xml(raw: &str) -> String {
