@@ -1,6 +1,6 @@
 [package]
 name = "upbeat"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Agent-native, high-performance uptime monitor and incident engine built with Rust and SQLite"
