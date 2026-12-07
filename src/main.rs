@@ -13,8 +13,9 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use upbeat::{
     ApiState, Event, HttpMethod, McpBackend, MonitorSpec, MonitorStateMachine, MonitorTarget,
-    Notifier, NotifierWorker, ProbeStatus, Prober, Result, Scheduler, SchedulerConfig, Storage,
-    StorageWriter, UpbeatConfig, UpbeatError, build_router, run_stdio,
+    Notifier, NotifierWorker, ProbeStatus, Prober, Result, RetentionWorker, Scheduler,
+    SchedulerConfig, Storage, StorageWriter, UpbeatConfig, UpbeatError, WatchdogSender,
+    build_router, run_stdio,
 };
 
 #[derive(Debug, Parser)]
@@ -367,6 +368,21 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 5,
                 shutdown_token.clone(),
             );
+            let retention_worker = RetentionWorker::spawn(
+                writer.clone(),
+                cfg.daemon.retention.clone(),
+                shutdown_token.clone(),
+            );
+            let watchdog_worker = if let Some(wd_cfg) = cfg.daemon.watchdog.clone() {
+                Some(WatchdogSender::spawn(
+                    cfg.daemon.db.clone(),
+                    cfg.daemon.region.clone(),
+                    wd_cfg,
+                    shutdown_token.clone(),
+                )?)
+            } else {
+                None
+            };
 
             let listen_addr = listen.or(cfg.daemon.listen);
             let http_server = if let Some(ref addr) = listen_addr {
@@ -427,6 +443,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
             shutdown_token.cancel();
             let _ = notify_worker.await;
+            let _ = retention_worker.await;
+            if let Some(wd) = watchdog_worker {
+                let _ = wd.await;
+            }
             if let Some(srv) = http_server {
                 let _ = srv.await;
             }

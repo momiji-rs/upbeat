@@ -360,6 +360,80 @@ async fn api_iac_crud_auth_metrics_incidents_and_sse_replay() {
         .unwrap();
     assert_eq!(del_c.status(), 204);
 
+    // 9. Embedded Status Page, SVG badge, Push endpoint & Rollups API
+    let status_html = client
+        .get(format!("{base}/status"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(status_html.contains("upbeat Status"));
+
+    let push_spec = MonitorSpec {
+        id: "cron-push".to_owned(),
+        name: "Cron Push".to_owned(),
+        group: None,
+        tags: BTreeSet::new(),
+        target: MonitorTarget::Push {
+            token: "push-secret-123".to_owned(),
+            grace_secs: 60,
+        },
+        interval_secs: 60,
+        retry_interval_secs: None,
+        timeout_ms: 1000,
+        degraded_latency_ms: None,
+        confirm_failures: 1,
+        confirm_recoveries: 1,
+        paused: false,
+    };
+    let p_create = post_json(
+        &client,
+        format!("{base}/api/v1/monitors"),
+        "tok-admin",
+        &push_spec,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(p_create.status(), 201);
+
+    let bad_push = client
+        .get(format!("{base}/api/v1/push/wrong-token"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_push.status(), 404);
+
+    let ok_push = client
+        .post(format!("{base}/api/v1/push/push-secret-123"))
+        .body("finished")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_push.status(), 200);
+    let push_json: serde_json::Value = read_json(ok_push).await;
+    assert_eq!(push_json["monitor_id"], "cron-push");
+    assert_eq!(push_json["status"], "up");
+
+    let badge = client
+        .get(format!("{base}/badge/cron-push.svg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(badge.status(), 200);
+    let svg = badge.text().await.unwrap();
+    assert!(svg.contains("<svg") && svg.contains("Cron Push") && svg.contains("up"));
+
+    let rollups_resp = client
+        .get(format!("{base}/api/v1/monitors/cron-push/rollups?granularity=hourly"))
+        .bearer_auth("tok-read")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rollups_resp.status(), 200);
+
     server.abort();
     scheduler.shutdown().await.unwrap();
     target_srv.abort();

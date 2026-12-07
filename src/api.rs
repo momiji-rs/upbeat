@@ -9,7 +9,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{Duration as ChronoDuration, Utc};
@@ -23,10 +23,11 @@ use crate::error::UpbeatError;
 use crate::mcp::McpBackend;
 use crate::model::{
     ApiScope, Event, Incident, IncidentNote, MonitorSpec, MonitorSummary, NotificationChannel,
-    ProbeResult, ProbeStatus,
+    ProbeResult, ProbeStatus, RollupBucket,
 };
 use crate::scheduler::SchedulerHandle;
 use crate::storage::Storage;
+use crate::ui::{render_status_page, render_svg_badge};
 use crate::writer::StorageWriter;
 
 /// Shared state for the `axum` HTTP/SSE/MCP server.
@@ -63,6 +64,9 @@ impl ApiState {
 /// Builds the complete `axum::Router` for health, Prometheus metrics, REST API v1, and SSE.
 pub fn build_router(state: ApiState) -> Router {
     Router::new()
+        .route("/", get(status_page))
+        .route("/status", get(status_page))
+        .route("/badge/{id}", get(badge_svg))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
         .route("/api/v1/overview", get(get_overview))
@@ -73,6 +77,8 @@ pub fn build_router(state: ApiState) -> Router {
         )
         .route("/api/v1/monitors/{id}/check", post(trigger_monitor_check))
         .route("/api/v1/monitors/{id}/silence", post(silence_monitor))
+        .route("/api/v1/monitors/{id}/rollups", get(list_monitor_rollups))
+        .route("/api/v1/push/{token}", get(push_ping).post(push_ping))
         .route(
             "/api/v1/notification-channels",
             get(list_channels).post(create_channel),
@@ -663,6 +669,95 @@ async fn handle_mcp(
         Some(resp) => Ok((StatusCode::OK, Json(resp)).into_response()),
         None => Ok(StatusCode::ACCEPTED.into_response()),
     }
+}
+
+async fn status_page() -> Html<&'static str> {
+    Html(render_status_page())
+}
+
+async fn badge_svg(
+    State(state): State<ApiState>,
+    Path(raw_id): Path<String>,
+) -> std::result::Result<Response, ApiError> {
+    let id = raw_id.strip_suffix(".svg").unwrap_or(&raw_id);
+    let store = Storage::open(&state.db_path)?;
+    let summary = store.monitor_summary(id, 24)?;
+    let svg = render_svg_badge(
+        &summary.name,
+        summary.latest_status,
+        summary.uptime_pct,
+    );
+    let mut resp = (StatusCode::OK, svg).into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct RollupsQuery {
+    #[serde(default = "default_granularity")]
+    granularity: String,
+    #[serde(default = "default_rollups_limit")]
+    limit: usize,
+}
+
+fn default_granularity() -> String {
+    "hourly".to_owned()
+}
+
+const fn default_rollups_limit() -> usize {
+    90
+}
+
+async fn list_monitor_rollups(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<RollupsQuery>,
+) -> std::result::Result<Json<Vec<RollupBucket>>, ApiError> {
+    authorize(&state, &headers, ApiScope::ReadOnly)?;
+    let daily = match query.granularity.trim().to_ascii_lowercase().as_str() {
+        "hourly" => false,
+        "daily" => true,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "invalid granularity `{other}` (expected hourly or daily)"
+            )));
+        }
+    };
+    let store = Storage::open(&state.db_path)?;
+    if store.get_monitor(&id)?.is_none() {
+        return Err(ApiError::not_found(format!("monitor `{id}` not found")));
+    }
+    Ok(Json(store.list_rollups(&id, daily, query.limit.clamp(1, 365))?))
+}
+
+#[derive(Debug, Deserialize)]
+struct PushQuery {
+    #[serde(default)]
+    payload: Option<String>,
+}
+
+async fn push_ping(
+    State(state): State<ApiState>,
+    Path(token): Path<String>,
+    Query(query): Query<PushQuery>,
+    body: String,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let payload = if !body.trim().is_empty() {
+        Some(body)
+    } else {
+        query.payload
+    };
+    let (monitor_id, result, events) = state.writer.record_push_ping(&token, payload).await?;
+    Ok(Json(json!({
+        "monitor_id": monitor_id,
+        "status": result.status,
+        "checked_at": result.checked_at,
+        "events": events,
+    })))
 }
 
 fn normalize_monitor_spec(spec: &mut MonitorSpec) -> std::result::Result<(), ApiError> {
