@@ -6,8 +6,9 @@
 //! - **Configuration**: Declarative multi-website TOML loader via [`UpbeatConfig`].
 //! - **Probing**: Async HTTP(S) (methods, headers, status ranges, body assertions, TLS expiry) and TCP probes via [`Prober`].
 //! - **Anti-flapping**: [`MonitorStateMachine`] turns consecutive failures and recoveries into structured incident [`Transition`]s.
-//! - **Persistence**: [`Storage`] and batched [`StorageWriter`] write checks, incidents, notes, and cursor-addressable [`Event`]s to SQLite (WAL mode).
+//! - **Persistence**: [`Storage`] and batched [`StorageWriter`] write checks, incidents, notes, notification outbox, and cursor-addressable [`Event`]s to SQLite (WAL mode).
 //! - **Scheduling**: [`Scheduler`] runs concurrent monitors with startup jitter, fast-retry confirmation, maintenance silence, and self-connectivity protection.
+//! - **Notifications**: [`Notifier`] and [`NotifierWorker`] deliver reliable Webhook (HMAC-SHA256), Telegram, Discord, and Slack alerts from the outbox.
 //!
 //! ## Example
 //! ```no_run
@@ -33,18 +34,21 @@ pub mod config;
 pub mod error;
 pub mod incident;
 pub mod model;
+pub mod notify;
 pub mod probe;
 pub mod scheduler;
 pub mod storage;
 pub mod writer;
 
-pub use config::{DaemonConfig, UpbeatConfig};
+pub use config::{ApiTokenConfig, DaemonConfig, UpbeatConfig};
 pub use error::{Result, UpbeatError};
 pub use incident::{MonitorStateMachine, Transition};
 pub use model::{
-    ErrorClass, Event, EventKind, HttpMethod, Incident, IncidentNote, IncidentState, MonitorSpec,
-    MonitorTarget, ProbeResult, ProbeStatus,
+    ApiScope, ErrorClass, Event, EventKind, HttpMethod, Incident, IncidentNote, IncidentState,
+    MonitorSpec, MonitorSummary, MonitorTarget, NotificationChannel, NotificationChannelKind,
+    OutboxItem, OutboxStatus, ProbeResult, ProbeStatus, default_notification_events,
 };
+pub use notify::{Notifier, NotifierWorker, sign_webhook_payload};
 pub use probe::Prober;
 pub use scheduler::{Scheduler, SchedulerConfig, SchedulerHandle};
 pub use storage::Storage;

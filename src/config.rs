@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::error::{Result, UpbeatError};
-use crate::model::{HttpMethod, MonitorSpec, MonitorTarget};
+use crate::model::{
+    ApiScope, EventKind, HttpMethod, MonitorSpec, MonitorTarget, NotificationChannel,
+    NotificationChannelKind, default_notification_events,
+};
 
 const fn default_max_concurrency() -> usize {
     32
@@ -57,6 +60,15 @@ const fn default_true() -> bool {
     true
 }
 
+/// Scoped API token entry configured for the HTTP/MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ApiTokenConfig {
+    /// Bearer token secret.
+    pub token: String,
+    /// Assigned permission scope.
+    pub scope: ApiScope,
+}
+
 /// Daemon-wide runtime configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -67,6 +79,12 @@ pub struct DaemonConfig {
     /// Region label attached to checks and diagnostics.
     #[serde(default = "default_region")]
     pub region: String,
+    /// Optional HTTP/SSE/MCP bind address (e.g. `"127.0.0.1:8080"` or `"0.0.0.0:8080"`).
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Optional bearer tokens for HTTP/SSE/MCP authentication. When empty, auth is disabled.
+    #[serde(default)]
+    pub api_tokens: Vec<ApiTokenConfig>,
     /// Maximum concurrent in-flight probes across all monitors.
     #[serde(default = "default_max_concurrency")]
     pub max_concurrency: usize,
@@ -86,6 +104,8 @@ impl Default for DaemonConfig {
         Self {
             db: default_db_path(),
             region: default_region(),
+            listen: None,
+            api_tokens: Vec::new(),
             max_concurrency: default_max_concurrency(),
             write_batch_size: default_write_batch_size(),
             write_flush_ms: default_write_flush_ms(),
@@ -111,6 +131,8 @@ pub struct UpbeatConfig {
     pub daemon: DaemonConfig,
     /// Validated monitor specifications.
     pub monitors: Vec<MonitorSpec>,
+    /// Validated outbound notification channels.
+    pub notification_channels: Vec<NotificationChannel>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +141,21 @@ struct RawConfigFile {
     daemon: DaemonConfig,
     #[serde(default)]
     monitors: Vec<MonitorEntry>,
+    #[serde(default)]
+    notification_channels: Vec<NotificationChannelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NotificationChannelEntry {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    events: Option<Vec<EventKind>>,
+    #[serde(flatten)]
+    config: NotificationChannelKind,
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,7 +220,18 @@ impl UpbeatConfig {
         if daemon.region.trim().is_empty() {
             daemon.region = default_region();
         }
-        // Validate connectivity targets eagerly
+        if let Some(ref listen) = daemon.listen
+            && listen.trim().is_empty()
+        {
+            daemon.listen = None;
+        }
+        for tok in &daemon.api_tokens {
+            if tok.token.trim().is_empty() {
+                return Err(UpbeatError::Config(
+                    "daemon.api_tokens entries cannot have an empty `token`".to_owned(),
+                ));
+            }
+        }
         let _ = daemon.parsed_connectivity_targets()?;
 
         let mut seen_ids = HashSet::new();
@@ -213,7 +261,6 @@ impl UpbeatConfig {
                             "monitor `{id}` has expected_status_min ({min_status}) > expected_status_max ({max_status})"
                         )));
                     }
-                    // Validate URL scheme and host via MonitorTarget::parse
                     let base = MonitorTarget::parse(&url, min_status)?;
                     match base {
                         MonitorTarget::Http { url, .. } => MonitorTarget::Http {
@@ -285,7 +332,42 @@ impl UpbeatConfig {
             });
         }
 
-        Ok(Self { daemon, monitors })
+        let mut seen_channel_ids = HashSet::new();
+        let mut notification_channels = Vec::with_capacity(raw.notification_channels.len());
+        for entry in raw.notification_channels {
+            let id = entry.id.trim().to_owned();
+            if id.is_empty() {
+                return Err(UpbeatError::Config(
+                    "notification_channel `id` cannot be empty".to_owned(),
+                ));
+            }
+            if !seen_channel_ids.insert(id.clone()) {
+                return Err(UpbeatError::Config(format!(
+                    "duplicate notification_channel `id` `{id}`"
+                )));
+            }
+            let events = entry
+                .events
+                .map(|list| list.into_iter().collect())
+                .unwrap_or_else(default_notification_events);
+            notification_channels.push(NotificationChannel {
+                id: id.clone(),
+                name: entry
+                    .name
+                    .map(|n| n.trim().to_owned())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(id),
+                enabled: entry.enabled,
+                events,
+                config: entry.config,
+            });
+        }
+
+        Ok(Self {
+            daemon,
+            monitors,
+            notification_channels,
+        })
     }
 
     /// Reads and parses a TOML configuration file from disk.

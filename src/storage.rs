@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
@@ -12,7 +12,8 @@ use crate::error::{Result, UpbeatError};
 use crate::incident::Transition;
 use crate::model::{
     ErrorClass, Event, EventKind, Incident, IncidentNote, IncidentState, MonitorSpec,
-    MonitorTarget, ProbeResult, ProbeStatus,
+    MonitorSummary, MonitorTarget, NotificationChannel, NotificationChannelKind, OutboxItem,
+    OutboxStatus, ProbeResult, ProbeStatus,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -83,6 +84,30 @@ CREATE TABLE IF NOT EXISTS events (
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS notification_channels (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    events_json TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notification_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id TEXT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+    event_seq_id INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_attempt_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_due
+    ON notification_outbox(status, next_attempt_at);
 "#;
 
 /// SQLite-backed store for monitors, checks, incidents, notes, and append-only events.
@@ -174,6 +199,141 @@ impl Storage {
             .map_err(UpbeatError::from)
     }
 
+    /// Fetches a single monitor by ID, if present.
+    pub fn get_monitor(&self, monitor_id: &str) -> Result<Option<MonitorSpec>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, group_name, tags_json, target_json, interval_secs,
+                    retry_interval_secs, timeout_ms, degraded_latency_ms,
+                    confirm_failures, confirm_recoveries, paused
+             FROM monitors WHERE id = ?1",
+        )?;
+        stmt.query_row(params![monitor_id], row_to_monitor)
+            .optional()
+            .map_err(UpbeatError::from)
+    }
+
+    /// Fetches a single incident by ID, if present.
+    pub fn get_incident(&self, incident_id: i64) -> Result<Option<Incident>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, monitor_id, state, opened_at, resolved_at, failure_count,
+                    error_class, last_error, diagnostics_json
+             FROM incidents WHERE id = ?1",
+        )?;
+        stmt.query_row(params![incident_id], row_to_incident)
+            .optional()
+            .map_err(UpbeatError::from)
+    }
+
+    /// Computes aggregated health and latency summary for `monitor_id` over the past `window_hours`.
+    pub fn monitor_summary(&self, monitor_id: &str, window_hours: u32) -> Result<MonitorSummary> {
+        let Some(spec) = self.get_monitor(monitor_id)? else {
+            return Err(UpbeatError::NotFound(format!(
+                "monitor `{monitor_id}` not found"
+            )));
+        };
+
+        let hours = i64::from(window_hours.max(1));
+        let cutoff = (Utc::now() - ChronoDuration::hours(hours)).to_rfc3339();
+        let mut stmt = self.conn.prepare(
+            "SELECT status, latency_ms
+             FROM checks
+             WHERE monitor_id = ?1 AND checked_at >= ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![monitor_id, cutoff], |row| {
+                let status: String = row.get(0)?;
+                let latency_raw: i64 = row.get(1)?;
+                Ok((status, u64::try_from(latency_raw).unwrap_or(0)))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut up_checks = 0u64;
+        let mut degraded_checks = 0u64;
+        let mut down_checks = 0u64;
+        let mut latencies = Vec::with_capacity(rows.len());
+        let mut latency_sum: u128 = 0;
+
+        for (status, lat) in rows {
+            match status.as_str() {
+                "up" => up_checks += 1,
+                "degraded" => degraded_checks += 1,
+                _ => down_checks += 1,
+            }
+            latencies.push(lat);
+            latency_sum += u128::from(lat);
+        }
+
+        let total_checks = up_checks + degraded_checks + down_checks;
+        let uptime_pct = if total_checks > 0 {
+            Some(((up_checks + degraded_checks) as f64 / total_checks as f64) * 100.0)
+        } else {
+            None
+        };
+        let avg_latency_ms = if total_checks > 0 {
+            Some(latency_sum as f64 / total_checks as f64)
+        } else {
+            None
+        };
+        let p95_latency_ms = if latencies.is_empty() {
+            None
+        } else {
+            latencies.sort_unstable();
+            let idx = ((latencies.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(latencies.len() - 1);
+            Some(latencies[idx])
+        };
+
+        let latest: Option<(ProbeStatus, u64, Option<i64>, DateTime<Utc>)> = self
+            .conn
+            .query_row(
+                "SELECT status, latency_ms, tls_expires_in_days, checked_at
+                 FROM checks
+                 WHERE monitor_id = ?1
+                 ORDER BY id DESC LIMIT 1",
+                params![monitor_id],
+                |row| {
+                    let st_str: String = row.get(0)?;
+                    let lat_raw: i64 = row.get(1)?;
+                    let tls_days: Option<i64> = row.get(2)?;
+                    let checked_str: String = row.get(3)?;
+                    let status = match st_str.as_str() {
+                        "up" => ProbeStatus::Up,
+                        "degraded" => ProbeStatus::Degraded,
+                        _ => ProbeStatus::Down,
+                    };
+                    Ok((
+                        status,
+                        u64::try_from(lat_raw).unwrap_or(0),
+                        tls_days,
+                        parse_rfc3339(&checked_str, 3)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let active_incident_id = self.active_incident(monitor_id)?.map(|inc| inc.id);
+
+        Ok(MonitorSummary {
+            monitor_id: spec.id,
+            name: spec.name,
+            group: spec.group,
+            paused: spec.paused,
+            total_checks,
+            up_checks,
+            degraded_checks,
+            down_checks,
+            uptime_pct,
+            avg_latency_ms,
+            p95_latency_ms,
+            latest_status: latest.as_ref().map(|l| l.0),
+            latest_latency_ms: latest.as_ref().map(|l| l.1),
+            latest_tls_expires_in_days: latest.as_ref().and_then(|l| l.2),
+            latest_checked_at: latest.map(|l| l.3),
+            active_incident_id,
+        })
+    }
+
     /// Deletes a monitor and cascades to its checks and incidents. Returns `true` if a row existed.
     pub fn delete_monitor(&self, monitor_id: &str) -> Result<bool> {
         let affected = self
@@ -203,6 +363,7 @@ impl Storage {
             json!({ "silenced_until": until_str }),
             Utc::now(),
         )?;
+        enqueue_notifications_in_tx(&tx, std::slice::from_ref(&event))?;
         tx.commit()?;
         Ok(event)
     }
@@ -419,6 +580,7 @@ impl Storage {
             }
         }
 
+        enqueue_notifications_in_tx(&tx, &events)?;
         tx.commit()?;
         Ok(events)
     }
@@ -438,6 +600,7 @@ impl Storage {
             json!({ "baseline_errors": baseline_errors }),
             Utc::now(),
         )?;
+        enqueue_notifications_in_tx(&tx, std::slice::from_ref(&event))?;
         tx.commit()?;
         Ok(event)
     }
@@ -490,6 +653,7 @@ impl Storage {
             json!({ "incident_id": incident.id }),
             now,
         )?;
+        enqueue_notifications_in_tx(&tx, std::slice::from_ref(&event))?;
         tx.commit()?;
         Ok((incident, event))
     }
@@ -543,6 +707,7 @@ impl Storage {
             }),
             now,
         )?;
+        enqueue_notifications_in_tx(&tx, std::slice::from_ref(&event))?;
         tx.commit()?;
         Ok((note, event))
     }
@@ -583,6 +748,170 @@ impl Storage {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(UpbeatError::from)
     }
+
+    /// Inserts or updates a [`NotificationChannel`].
+    pub fn upsert_notification_channel(&self, channel: &NotificationChannel) -> Result<()> {
+        let events_json = serde_json::to_string(&channel.events)?;
+        let config_json = serde_json::to_string(&channel.config)?;
+        let now = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO notification_channels (id, name, enabled, events_json, config_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 enabled = excluded.enabled,
+                 events_json = excluded.events_json,
+                 config_json = excluded.config_json",
+            params![
+                channel.id,
+                channel.name,
+                i64::from(channel.enabled),
+                events_json,
+                config_json,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a notification channel by ID, if present.
+    pub fn get_notification_channel(&self, id: &str) -> Result<Option<NotificationChannel>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, enabled, events_json, config_json
+             FROM notification_channels WHERE id = ?1",
+        )?;
+        stmt.query_row(params![id], row_to_notification_channel)
+            .optional()
+            .map_err(UpbeatError::from)
+    }
+
+    /// Lists all configured notification channels ordered by `id`.
+    pub fn list_notification_channels(&self) -> Result<Vec<NotificationChannel>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, enabled, events_json, config_json
+             FROM notification_channels ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_notification_channel)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(UpbeatError::from)
+    }
+
+    /// Deletes a notification channel (and cascades pending outbox rows).
+    pub fn delete_notification_channel(&self, id: &str) -> Result<bool> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM notification_channels WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// Explicitly enqueues matching notifications for `events` into the outbox.
+    pub fn enqueue_notifications_for_events(&mut self, events: &[Event]) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let count = enqueue_notifications_in_tx(&tx, events)?;
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Returns due `pending` outbox items whose `next_attempt_at <= now`.
+    pub fn claim_due_outbox(&self, limit: usize) -> Result<Vec<OutboxItem>> {
+        let now = Utc::now().to_rfc3339();
+        let limit_i64 = i64::try_from(limit).unwrap_or(50);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, channel_id, event_seq_id, payload_json, status, attempts,
+                    last_error, next_attempt_at, created_at
+             FROM notification_outbox
+             WHERE status = 'pending' AND next_attempt_at <= ?1
+             ORDER BY id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit_i64], row_to_outbox_item)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(UpbeatError::from)
+    }
+
+    /// Marks an outbox item as `delivered`.
+    pub fn mark_outbox_delivered(&self, outbox_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE notification_outbox SET status = 'delivered', last_error = NULL WHERE id = ?1",
+            params![outbox_id],
+        )?;
+        Ok(())
+    }
+
+    /// Records a failed delivery attempt and either schedules `next_attempt_at` or moves to `dead_letter`.
+    pub fn mark_outbox_failed(
+        &self,
+        outbox_id: i64,
+        error: &str,
+        next_attempt_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        match next_attempt_at {
+            Some(next) => {
+                self.conn.execute(
+                    "UPDATE notification_outbox
+                     SET attempts = attempts + 1, last_error = ?1, next_attempt_at = ?2
+                     WHERE id = ?3",
+                    params![error, next.to_rfc3339(), outbox_id],
+                )?;
+            }
+            None => {
+                self.conn.execute(
+                    "UPDATE notification_outbox
+                     SET status = 'dead_letter', attempts = attempts + 1, last_error = ?1
+                     WHERE id = ?2",
+                    params![error, outbox_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn enqueue_notifications_in_tx(tx: &Transaction<'_>, events: &[Event]) -> Result<usize> {
+    if events.is_empty() {
+        return Ok(0);
+    }
+    let channels: Vec<(String, BTreeSet<EventKind>)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, events_json FROM notification_channels WHERE enabled = 1")?;
+        let mapped = stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let events_str: String = row.get(1)?;
+            let subscribed: BTreeSet<EventKind> = serde_json::from_str(&events_str).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?;
+            Ok((id, subscribed))
+        })?;
+        mapped.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+
+    if channels.is_empty() {
+        return Ok(0);
+    }
+
+    let now_str = Utc::now().to_rfc3339();
+    let mut enqueued = 0usize;
+    let mut insert_stmt = tx.prepare(
+        "INSERT INTO notification_outbox (
+            channel_id, event_seq_id, payload_json, status, attempts, last_error, next_attempt_at, created_at
+         )
+         VALUES (?1, ?2, ?3, 'pending', 0, NULL, ?4, ?4)",
+    )?;
+
+    for event in events {
+        let payload_json = serde_json::to_string(event)?;
+        for (channel_id, subscribed) in &channels {
+            if subscribed.contains(&event.kind) {
+                insert_stmt.execute(params![channel_id, event.seq_id, payload_json, now_str])?;
+                enqueued += 1;
+            }
+        }
+    }
+    Ok(enqueued)
 }
 
 fn migrate_v02_columns(conn: &Connection) -> Result<()> {
@@ -782,6 +1111,54 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         incident_id: row.get(3)?,
         payload,
         created_at,
+    })
+}
+
+fn row_to_notification_channel(row: &rusqlite::Row<'_>) -> rusqlite::Result<NotificationChannel> {
+    let enabled_raw: i64 = row.get(2)?;
+    let events_str: String = row.get(3)?;
+    let config_str: String = row.get(4)?;
+
+    let events: BTreeSet<EventKind> = serde_json::from_str(&events_str).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    let config: NotificationChannelKind = serde_json::from_str(&config_str).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+
+    Ok(NotificationChannel {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        enabled: enabled_raw != 0,
+        events,
+        config,
+    })
+}
+
+fn row_to_outbox_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxItem> {
+    let payload_str: String = row.get(3)?;
+    let status_str: String = row.get(4)?;
+    let attempts_raw: i64 = row.get(5)?;
+    let next_str: String = row.get(7)?;
+    let created_str: String = row.get(8)?;
+
+    let payload: serde_json::Value = serde_json::from_str(&payload_str).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    let status = OutboxStatus::from_str(&status_str).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+
+    Ok(OutboxItem {
+        id: row.get(0)?,
+        channel_id: row.get(1)?,
+        event_seq_id: row.get(2)?,
+        payload,
+        status,
+        attempts: u32::try_from(attempts_raw).unwrap_or(0),
+        last_error: row.get(6)?,
+        next_attempt_at: parse_rfc3339(&next_str, 7)?,
+        created_at: parse_rfc3339(&created_str, 8)?,
     })
 }
 

@@ -559,3 +559,212 @@ pub struct Event {
     /// UTC timestamp when the event was persisted.
     pub created_at: DateTime<Utc>,
 }
+
+const fn default_channel_enabled() -> bool {
+    true
+}
+
+/// Default set of event kinds that trigger outbound notifications.
+#[must_use]
+pub fn default_notification_events() -> BTreeSet<EventKind> {
+    BTreeSet::from([
+        EventKind::IncidentOpened,
+        EventKind::IncidentResolved,
+        EventKind::CertExpiring,
+        EventKind::ConnectivityGuardTripped,
+    ])
+}
+
+/// Delivery transport configuration for a [`NotificationChannel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NotificationChannelKind {
+    /// Generic HTTP POST webhook with optional HMAC-SHA256 signing and custom headers.
+    Webhook {
+        /// Destination HTTP(S) endpoint URL.
+        url: String,
+        /// Optional HMAC-SHA256 shared secret for `X-Upbeat-Signature-256`.
+        #[serde(default)]
+        secret: Option<String>,
+        /// Optional custom HTTP headers.
+        #[serde(default)]
+        headers: BTreeMap<String, String>,
+    },
+    /// Telegram Bot API `sendMessage` transport.
+    Telegram {
+        /// Telegram bot token.
+        bot_token: String,
+        /// Destination chat or channel ID.
+        chat_id: String,
+    },
+    /// Discord incoming webhook transport.
+    Discord {
+        /// Discord webhook URL.
+        webhook_url: String,
+    },
+    /// Slack incoming webhook transport.
+    Slack {
+        /// Slack webhook URL.
+        webhook_url: String,
+    },
+}
+
+/// Configured outbound notification destination.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationChannel {
+    /// Stable channel identifier (used for IaC and CRUD APIs).
+    pub id: String,
+    /// Human-readable channel name.
+    pub name: String,
+    /// Whether this channel actively receives queued notifications.
+    #[serde(default = "default_channel_enabled")]
+    pub enabled: bool,
+    /// Event kinds subscribed by this channel.
+    #[serde(default = "default_notification_events")]
+    pub events: BTreeSet<EventKind>,
+    /// Transport-specific configuration.
+    pub config: NotificationChannelKind,
+}
+
+/// Delivery lifecycle state of an outbox item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxStatus {
+    /// Waiting to be delivered or retried.
+    Pending,
+    /// Successfully delivered to the destination transport.
+    Delivered,
+    /// Exhausted retry budget and moved to dead-letter state.
+    DeadLetter,
+}
+
+impl OutboxStatus {
+    /// Returns the canonical lowercase string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Delivered => "delivered",
+            Self::DeadLetter => "dead_letter",
+        }
+    }
+}
+
+impl FromStr for OutboxStatus {
+    type Err = UpbeatError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "delivered" => Ok(Self::Delivered),
+            "dead_letter" => Ok(Self::DeadLetter),
+            other => Err(UpbeatError::NotFound(format!(
+                "unknown outbox status `{other}`"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for OutboxStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Persisted outbound notification delivery item in the SQLite outbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxItem {
+    /// Unique outbox row identifier.
+    pub id: i64,
+    /// Target [`NotificationChannel`] ID.
+    pub channel_id: String,
+    /// Source [`Event::seq_id`].
+    pub event_seq_id: i64,
+    /// Serialized [`Event`] JSON payload.
+    pub payload: serde_json::Value,
+    /// Current delivery state.
+    pub status: OutboxStatus,
+    /// Number of failed delivery attempts so far.
+    pub attempts: u32,
+    /// Error from the most recent failed attempt, if any.
+    pub last_error: Option<String>,
+    /// Earliest UTC timestamp for the next delivery attempt.
+    pub next_attempt_at: DateTime<Utc>,
+    /// UTC timestamp when the outbox row was enqueued.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Aggregated monitor health & latency summary over a time window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorSummary {
+    /// Monitor identifier.
+    pub monitor_id: String,
+    /// Monitor display name.
+    pub name: String,
+    /// Optional group name.
+    pub group: Option<String>,
+    /// Whether monitoring is paused.
+    pub paused: bool,
+    /// Total checks recorded within the window.
+    pub total_checks: u64,
+    /// Number of `up` checks within the window.
+    pub up_checks: u64,
+    /// Number of `degraded` checks within the window.
+    pub degraded_checks: u64,
+    /// Number of `down` checks within the window.
+    pub down_checks: u64,
+    /// Percentage of non-down checks `(up + degraded) / total * 100.0`, if `total_checks > 0`.
+    pub uptime_pct: Option<f64>,
+    /// Mean latency in milliseconds within the window.
+    pub avg_latency_ms: Option<f64>,
+    /// 95th percentile latency in milliseconds within the window.
+    pub p95_latency_ms: Option<u64>,
+    /// Most recent probe status, if any check has been recorded.
+    pub latest_status: Option<ProbeStatus>,
+    /// Most recent probe latency in milliseconds.
+    pub latest_latency_ms: Option<u64>,
+    /// Most recent inspected TLS certificate remaining days.
+    pub latest_tls_expires_in_days: Option<i64>,
+    /// UTC timestamp of the most recent probe.
+    pub latest_checked_at: Option<DateTime<Utc>>,
+    /// Active (`open` or `acknowledged`) incident ID, if any.
+    pub active_incident_id: Option<i64>,
+}
+
+/// Permission level assigned to an API bearer token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiScope {
+    /// Read-only access to status, incidents, events, and read MCP tools/resources.
+    ReadOnly,
+    /// Responder access (ReadOnly + ack incidents, add notes, trigger checks, silence monitors).
+    Responder,
+    /// Full administrative access (Responder + monitor and notification channel CRUD).
+    Admin,
+}
+
+impl ApiScope {
+    /// Returns `true` if `self` satisfies the `required` permission level.
+    #[must_use]
+    pub const fn allows(self, required: Self) -> bool {
+        matches!(
+            (self, required),
+            (Self::Admin, _)
+                | (Self::Responder, Self::ReadOnly | Self::Responder)
+                | (Self::ReadOnly, Self::ReadOnly)
+        )
+    }
+}
+
+/// Ordering requirement check: `EventKind` needs `Ord` for `BTreeSet<EventKind>`.
+impl Ord for EventKind {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl PartialOrd for EventKind {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}

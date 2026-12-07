@@ -9,7 +9,9 @@ use tokio::time::MissedTickBehavior;
 
 use crate::error::{Result, UpbeatError};
 use crate::incident::Transition;
-use crate::model::{Event, Incident, MonitorSpec, ProbeResult};
+use crate::model::{
+    Event, Incident, IncidentNote, MonitorSpec, NotificationChannel, OutboxItem, ProbeResult,
+};
 use crate::storage::Storage;
 
 const EVENT_BROADCAST_CAPACITY: usize = 1024;
@@ -47,6 +49,42 @@ enum WriteCommand {
     SilencedUntil {
         monitor_id: String,
         reply: oneshot::Sender<Result<Option<DateTime<Utc>>>>,
+    },
+    AckIncident {
+        incident_id: i64,
+        reply: oneshot::Sender<Result<(Incident, Event)>>,
+    },
+    AddIncidentNote {
+        incident_id: i64,
+        author: String,
+        body: String,
+        reply: oneshot::Sender<Result<(IncidentNote, Event)>>,
+    },
+    UpsertNotificationChannel {
+        channel: Box<NotificationChannel>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    GetNotificationChannel {
+        id: String,
+        reply: oneshot::Sender<Result<Option<NotificationChannel>>>,
+    },
+    DeleteNotificationChannel {
+        id: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    ClaimDueOutbox {
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<OutboxItem>>>,
+    },
+    MarkOutboxDelivered {
+        outbox_id: i64,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    MarkOutboxFailed {
+        outbox_id: i64,
+        error: String,
+        next_attempt_at: Option<DateTime<Utc>>,
+        reply: oneshot::Sender<Result<()>>,
     },
     Flush {
         reply: oneshot::Sender<Result<()>>,
@@ -86,6 +124,42 @@ enum DbThreadJob {
     SilencedUntil {
         monitor_id: String,
         reply: oneshot::Sender<Result<Option<DateTime<Utc>>>>,
+    },
+    AckIncident {
+        incident_id: i64,
+        reply: oneshot::Sender<Result<(Incident, Event)>>,
+    },
+    AddIncidentNote {
+        incident_id: i64,
+        author: String,
+        body: String,
+        reply: oneshot::Sender<Result<(IncidentNote, Event)>>,
+    },
+    UpsertNotificationChannel {
+        channel: Box<NotificationChannel>,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    GetNotificationChannel {
+        id: String,
+        reply: oneshot::Sender<Result<Option<NotificationChannel>>>,
+    },
+    DeleteNotificationChannel {
+        id: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    ClaimDueOutbox {
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<OutboxItem>>>,
+    },
+    MarkOutboxDelivered {
+        outbox_id: i64,
+        reply: oneshot::Sender<Result<()>>,
+    },
+    MarkOutboxFailed {
+        outbox_id: i64,
+        error: String,
+        next_attempt_at: Option<DateTime<Utc>>,
+        reply: oneshot::Sender<Result<()>>,
     },
     Flush {
         reply: oneshot::Sender<Result<()>>,
@@ -236,6 +310,124 @@ impl StorageWriter {
         reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
     }
 
+    /// Acknowledges an open incident through the single-writer thread.
+    pub async fn ack_incident(&self, incident_id: i64) -> Result<(Incident, Event)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::AckIncident {
+                incident_id,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
+    /// Appends a timeline note to an incident through the single-writer thread.
+    pub async fn add_incident_note(
+        &self,
+        incident_id: i64,
+        author: &str,
+        body: &str,
+    ) -> Result<(IncidentNote, Event)> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::AddIncidentNote {
+                incident_id,
+                author: author.to_owned(),
+                body: body.to_owned(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
+    /// Inserts or updates a notification channel through the single-writer thread.
+    pub async fn upsert_notification_channel(&self, channel: NotificationChannel) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::UpsertNotificationChannel {
+                channel: Box::new(channel),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
+    /// Fetches a notification channel by ID through the single-writer thread.
+    pub async fn get_notification_channel(&self, id: &str) -> Result<Option<NotificationChannel>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::GetNotificationChannel {
+                id: id.to_owned(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
+    /// Deletes a notification channel by ID through the single-writer thread.
+    pub async fn delete_notification_channel(&self, id: &str) -> Result<bool> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::DeleteNotificationChannel {
+                id: id.to_owned(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
+    /// Claims up to `limit` due pending notification outbox items.
+    pub async fn claim_due_outbox(&self, limit: usize) -> Result<Vec<OutboxItem>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::ClaimDueOutbox {
+                limit,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
+    /// Marks an outbox item as delivered.
+    pub async fn mark_outbox_delivered(&self, outbox_id: i64) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::MarkOutboxDelivered {
+                outbox_id,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
+    /// Records a failed outbox delivery attempt.
+    pub async fn mark_outbox_failed(
+        &self,
+        outbox_id: i64,
+        error: &str,
+        next_attempt_at: Option<DateTime<Utc>>,
+    ) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WriteCommand::MarkOutboxFailed {
+                outbox_id,
+                error: error.to_owned(),
+                next_attempt_at,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| UpbeatError::ChannelClosed)?;
+        reply_rx.await.map_err(|_| UpbeatError::ChannelClosed)?
+    }
+
     /// Flushes any pending batched checks to SQLite.
     pub async fn flush(&self) -> Result<()> {
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -322,6 +514,92 @@ async fn run_batcher_task(
                     WriteCommand::SilencedUntil { monitor_id, reply } => {
                         flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
                         if job_tx.send(DbThreadJob::SilencedUntil { monitor_id, reply }).is_err() {
+                            break;
+                        }
+                    }
+                    WriteCommand::AckIncident { incident_id, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx.send(DbThreadJob::AckIncident { incident_id, reply }).is_err() {
+                            break;
+                        }
+                    }
+                    WriteCommand::AddIncidentNote {
+                        incident_id,
+                        author,
+                        body,
+                        reply,
+                    } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::AddIncidentNote {
+                                incident_id,
+                                author,
+                                body,
+                                reply,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::UpsertNotificationChannel { channel, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::UpsertNotificationChannel { channel, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::GetNotificationChannel { id, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::GetNotificationChannel { id, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::DeleteNotificationChannel { id, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::DeleteNotificationChannel { id, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::ClaimDueOutbox { limit, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx.send(DbThreadJob::ClaimDueOutbox { limit, reply }).is_err() {
+                            break;
+                        }
+                    }
+                    WriteCommand::MarkOutboxDelivered { outbox_id, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::MarkOutboxDelivered { outbox_id, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriteCommand::MarkOutboxFailed {
+                        outbox_id,
+                        error,
+                        next_attempt_at,
+                        reply,
+                    } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::MarkOutboxFailed {
+                                outbox_id,
+                                error,
+                                next_attempt_at,
+                                reply,
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -439,6 +717,48 @@ fn run_db_thread(
             }
             DbThreadJob::SilencedUntil { monitor_id, reply } => {
                 let _ = reply.send(storage.silenced_until(&monitor_id));
+            }
+            DbThreadJob::AckIncident { incident_id, reply } => {
+                let res = storage.ack_incident(incident_id);
+                if let Ok((_, ref event)) = res {
+                    let _ = event_tx.send(event.clone());
+                }
+                let _ = reply.send(res);
+            }
+            DbThreadJob::AddIncidentNote {
+                incident_id,
+                author,
+                body,
+                reply,
+            } => {
+                let res = storage.add_incident_note(incident_id, &author, &body);
+                if let Ok((_, ref event)) = res {
+                    let _ = event_tx.send(event.clone());
+                }
+                let _ = reply.send(res);
+            }
+            DbThreadJob::UpsertNotificationChannel { channel, reply } => {
+                let _ = reply.send(storage.upsert_notification_channel(&channel));
+            }
+            DbThreadJob::GetNotificationChannel { id, reply } => {
+                let _ = reply.send(storage.get_notification_channel(&id));
+            }
+            DbThreadJob::DeleteNotificationChannel { id, reply } => {
+                let _ = reply.send(storage.delete_notification_channel(&id));
+            }
+            DbThreadJob::ClaimDueOutbox { limit, reply } => {
+                let _ = reply.send(storage.claim_due_outbox(limit));
+            }
+            DbThreadJob::MarkOutboxDelivered { outbox_id, reply } => {
+                let _ = reply.send(storage.mark_outbox_delivered(outbox_id));
+            }
+            DbThreadJob::MarkOutboxFailed {
+                outbox_id,
+                error,
+                next_attempt_at,
+                reply,
+            } => {
+                let _ = reply.send(storage.mark_outbox_failed(outbox_id, &error, next_attempt_at));
             }
             DbThreadJob::Flush { reply } => {
                 let _ = reply.send(Ok(()));
