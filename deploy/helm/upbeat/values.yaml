@@ -1,0 +1,34 @@
+image:
+  repository: ghcr.io/momiji-rs/upbeat
+  tag: "0.4.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8080
+
+persistence:
+  enabled: true
+  size: 5Gi
+  storageClassName: ""
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 32Mi
+  limits:
+    cpu: 500m
+    memory: 128Mi
+
+config: |
+  [daemon]
+  db = "/data/upbeat.db"
+  region = "gke"
+  listen = "0.0.0.0:8080"
+  max_concurrency = 32
+
+  [[monitors]]
+  id = "example-web"
+  name = "Example Website"
+  url = "https://example.com"
+  interval_secs = 30

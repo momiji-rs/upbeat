@@ -1,0 +1,21 @@
+[Unit]
+Description=upbeat Uptime Monitor & Incident Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=upbeat
+Group=upbeat
+WorkingDirectory=/var/lib/upbeat
+ExecStart=/usr/local/bin/upbeat daemon --config /etc/upbeat/upbeat.toml --listen 127.0.0.1:8080
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/upbeat
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

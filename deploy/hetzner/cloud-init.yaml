@@ -1,0 +1,17 @@
+#cloud-config
+package_update: true
+packages:
+  - curl
+  - ca-certificates
+
+users:
+  - name: upbeat
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/upbeat
+
+runcmd:
+  - mkdir -p /etc/upbeat /var/lib/upbeat
+  - chown -R upbeat:upbeat /var/lib/upbeat
+  - systemctl daemon-reload
+  - systemctl enable --now upbeat.service
