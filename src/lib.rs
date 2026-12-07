@@ -40,6 +40,7 @@ pub mod notify;
 pub mod probe;
 pub mod scheduler;
 pub mod storage;
+pub mod watchdog;
 pub mod writer;
 
 pub use api::{ApiState, build_router};
@@ -56,4 +57,5 @@ pub use notify::{Notifier, NotifierWorker, sign_webhook_payload};
 pub use probe::Prober;
 pub use scheduler::{Scheduler, SchedulerConfig, SchedulerHandle};
 pub use storage::Storage;
+pub use watchdog::{RetentionWorker, WatchdogClient, WatchdogSender};
 pub use writer::StorageWriter;
