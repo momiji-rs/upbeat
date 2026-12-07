@@ -131,13 +131,13 @@ async fn cli_check_up_down_degraded_and_errors() {
 fn cli_config_check_valid_and_missing() {
     let out_human = run_cli(&["config-check", "--config", "upbeat.example.toml"]);
     assert_eq!(out_human.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out_human.stdout).contains("config OK: 3 monitor(s)"));
+    assert!(String::from_utf8_lossy(&out_human.stdout).contains("config OK: 4 monitor(s)"));
 
     let out_json = run_cli(&["--json", "config-check", "--config", "upbeat.example.toml"]);
     assert_eq!(out_json.status.code(), Some(0));
     let parsed: serde_json::Value = serde_json::from_slice(&out_json.stdout).unwrap();
     assert_eq!(parsed["valid"], true);
-    assert_eq!(parsed["monitor_count"], 3);
+    assert_eq!(parsed["monitor_count"], 4);
 
     let bad = run_cli(&["config-check", "--config", "/nonexistent/upbeat.toml"]);
     assert_eq!(bad.status.code(), Some(1));
