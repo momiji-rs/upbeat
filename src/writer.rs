@@ -144,6 +144,10 @@ enum WriteCommand {
         id: String,
         reply: oneshot::Sender<Result<bool>>,
     },
+    GetSubscriber {
+        id: String,
+        reply: oneshot::Sender<Result<Option<Subscriber>>>,
+    },
     ClaimDueSubscriberOutbox {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<SubscriberOutboxItem>>>,
@@ -288,6 +292,10 @@ enum DbThreadJob {
     DeleteSubscriber {
         id: String,
         reply: oneshot::Sender<Result<bool>>,
+    },
+    GetSubscriber {
+        id: String,
+        reply: oneshot::Sender<Result<Option<Subscriber>>>,
     },
     ClaimDueSubscriberOutbox {
         limit: usize,
@@ -710,6 +718,15 @@ impl StorageWriter {
         .await
     }
 
+    /// Fetches a subscriber by ID.
+    pub async fn get_subscriber(&self, id: &str) -> Result<Option<Subscriber>> {
+        self.rpc(|reply| WriteCommand::GetSubscriber {
+            id: id.to_owned(),
+            reply,
+        })
+        .await
+    }
+
     /// Claims up to `limit` due subscriber outbox records.
     pub async fn claim_due_subscriber_outbox(
         &self,
@@ -1087,6 +1104,15 @@ async fn run_batcher_task(
                             break;
                         }
                     }
+                    WriteCommand::GetSubscriber { id, reply } => {
+                        flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
+                        if job_tx
+                            .send(DbThreadJob::GetSubscriber { id, reply })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     WriteCommand::ClaimDueSubscriberOutbox { limit, reply } => {
                         flush_pending(&mut pending_items, &mut pending_replies, &job_tx);
                         if job_tx
@@ -1367,6 +1393,9 @@ fn run_db_thread(
             }
             DbThreadJob::DeleteSubscriber { id, reply } => {
                 let _ = reply.send(storage.delete_subscriber(&id));
+            }
+            DbThreadJob::GetSubscriber { id, reply } => {
+                let _ = reply.send(storage.get_subscriber(&id));
             }
             DbThreadJob::ClaimDueSubscriberOutbox { limit, reply } => {
                 let _ = reply.send(storage.claim_due_subscriber_outbox(limit));

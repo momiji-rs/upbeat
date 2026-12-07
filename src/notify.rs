@@ -8,8 +8,12 @@ use sha2::Sha256;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::StatusPageEmailConfig;
 use crate::error::{Result, UpbeatError};
-use crate::model::{NotificationChannel, NotificationChannelKind, OutboxItem};
+use crate::model::{
+    EmailProviderKind, NotificationChannel, NotificationChannelKind, OutboxItem, Subscriber,
+    SubscriberKind, SubscriberOutboxItem,
+};
 use crate::writer::StorageWriter;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -146,6 +150,134 @@ impl Notifier {
             }
         }
     }
+
+    /// Delivers a single [`SubscriberOutboxItem`] to `sub` via Email API, Webhook, Slack, or Discord.
+    pub async fn deliver_subscriber(
+        &self,
+        sub: &Subscriber,
+        item: &SubscriberOutboxItem,
+        email_cfg: Option<&StatusPageEmailConfig>,
+    ) -> Result<()> {
+        match sub.kind {
+            SubscriberKind::Email => {
+                let Some(cfg) = email_cfg else {
+                    return Err(UpbeatError::Config(
+                        "status_page.email is not configured for email subscribers".to_owned(),
+                    ));
+                };
+                let (subject, text_body, html_body) = format_subscriber_email(sub, item);
+                match cfg.provider {
+                    EmailProviderKind::Resend => {
+                        let body = serde_json::to_vec(&serde_json::json!({
+                            "from": cfg.from,
+                            "to": [sub.target],
+                            "subject": subject,
+                            "html": html_body,
+                            "text": text_body,
+                        }))?;
+                        let mut req = self
+                            .client
+                            .post(&cfg.api_url)
+                            .header("Content-Type", "application/json");
+                        if let Some(ref key) = cfg.api_key {
+                            req = req.bearer_auth(key);
+                        }
+                        let resp = req.body(body).send().await?;
+                        if !resp.status().is_success() {
+                            return Err(UpbeatError::Io(std::io::Error::other(format!(
+                                "resend email API returned HTTP {}",
+                                resp.status().as_u16()
+                            ))));
+                        }
+                        Ok(())
+                    }
+                    EmailProviderKind::Webhook => {
+                        let body = serde_json::to_vec(&serde_json::json!({
+                            "from": cfg.from,
+                            "to": sub.target,
+                            "subject": subject,
+                            "html": html_body,
+                            "text": text_body,
+                            "event": item.event_kind,
+                            "payload": item.payload,
+                        }))?;
+                        let mut req = self
+                            .client
+                            .post(&cfg.api_url)
+                            .header("Content-Type", "application/json");
+                        if let Some(ref key) = cfg.api_key {
+                            req = req.header("X-Upbeat-Signature-256", sign_webhook_payload(key, &body));
+                        }
+                        let resp = req.body(body).send().await?;
+                        if !resp.status().is_success() {
+                            return Err(UpbeatError::Io(std::io::Error::other(format!(
+                                "email webhook returned HTTP {}",
+                                resp.status().as_u16()
+                            ))));
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            SubscriberKind::Webhook => {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "event": item.event_kind,
+                    "subscriber_id": sub.id,
+                    "payload": item.payload,
+                }))?;
+                let mut req = self
+                    .client
+                    .post(&sub.target)
+                    .header("Content-Type", "application/json")
+                    .header("X-Upbeat-Delivery-Id", item.id.to_string());
+                if let Some(ref sec) = sub.secret {
+                    req = req.header("X-Upbeat-Signature-256", sign_webhook_payload(sec, &body));
+                }
+                let resp = req.body(body).send().await?;
+                if !resp.status().is_success() {
+                    return Err(UpbeatError::Io(std::io::Error::other(format!(
+                        "subscriber webhook returned HTTP {}",
+                        resp.status().as_u16()
+                    ))));
+                }
+                Ok(())
+            }
+            SubscriberKind::Slack => {
+                let summary = format_subscriber_summary(&item.event_kind, &item.payload);
+                let resp = self
+                    .client
+                    .post(&sub.target)
+                    .header("Content-Type", "application/json")
+                    .body(serde_json::to_vec(&serde_json::json!({ "text": summary }))?)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(UpbeatError::Io(std::io::Error::other(format!(
+                        "subscriber slack webhook returned HTTP {}",
+                        resp.status().as_u16()
+                    ))));
+                }
+                Ok(())
+            }
+            SubscriberKind::Discord => {
+                let summary = format_subscriber_summary(&item.event_kind, &item.payload);
+                let resp = self
+                    .client
+                    .post(&sub.target)
+                    .header("Content-Type", "application/json")
+                    .body(serde_json::to_vec(&serde_json::json!({ "content": summary }))?)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(UpbeatError::Io(std::io::Error::other(format!(
+                        "subscriber discord webhook returned HTTP {}",
+                        resp.status().as_u16()
+                    ))));
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Background worker that drains due outbox items with exponential backoff retries.
@@ -158,6 +290,19 @@ impl NotifierWorker {
     pub fn spawn(
         notifier: Notifier,
         writer: StorageWriter,
+        poll_interval: Duration,
+        max_attempts: u32,
+        token: CancellationToken,
+    ) -> JoinHandle<()> {
+        Self::spawn_with_email(notifier, writer, None, poll_interval, max_attempts, token)
+    }
+
+    /// Spawns the outbox dispatcher loop draining both channel and public subscriber outboxes.
+    #[must_use]
+    pub fn spawn_with_email(
+        notifier: Notifier,
+        writer: StorageWriter,
+        email_cfg: Option<StatusPageEmailConfig>,
         poll_interval: Duration,
         max_attempts: u32,
         token: CancellationToken,
@@ -196,16 +341,54 @@ impl NotifierWorker {
                                     let _ = writer.mark_outbox_delivered(item.id).await;
                                 }
                                 Err(err) => {
-                                    let next_attempt_num = item.attempts.saturating_add(1);
-                                    let next_at = if next_attempt_num >= max_attempts {
-                                        None
-                                    } else {
-                                        let backoff_secs =
-                                            2_i64.pow(next_attempt_num.min(10)).min(300);
-                                        Some(Utc::now() + ChronoDuration::seconds(backoff_secs))
-                                    };
+                                    let next_at = compute_retry_at(item.attempts, max_attempts);
                                     let _ = writer
                                         .mark_outbox_failed(item.id, &err.to_string(), next_at)
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    Err(UpbeatError::ChannelClosed) => break,
+                    Err(_) => {}
+                }
+
+                match writer.claim_due_subscriber_outbox(32).await {
+                    Ok(sub_items) => {
+                        for item in sub_items {
+                            if token.is_cancelled() {
+                                break;
+                            }
+                            let sub = match writer.get_subscriber(&item.subscriber_id).await {
+                                Ok(Some(sub)) => sub,
+                                Ok(None) => {
+                                    let _ = writer
+                                        .mark_subscriber_outbox_failed(
+                                            item.id,
+                                            "subscriber deleted",
+                                            None,
+                                        )
+                                        .await;
+                                    continue;
+                                }
+                                Err(_) => continue,
+                            };
+
+                            match notifier
+                                .deliver_subscriber(&sub, &item, email_cfg.as_ref())
+                                .await
+                            {
+                                Ok(()) => {
+                                    let _ = writer.mark_subscriber_outbox_delivered(item.id).await;
+                                }
+                                Err(err) => {
+                                    let next_at = compute_retry_at(item.attempts, max_attempts);
+                                    let _ = writer
+                                        .mark_subscriber_outbox_failed(
+                                            item.id,
+                                            &err.to_string(),
+                                            next_at,
+                                        )
                                         .await;
                                 }
                             }
@@ -222,6 +405,79 @@ impl NotifierWorker {
             }
         })
     }
+}
+
+fn compute_retry_at(attempts: u32, max_attempts: u32) -> Option<chrono::DateTime<Utc>> {
+    let next_attempt_num = attempts.saturating_add(1);
+    if next_attempt_num >= max_attempts {
+        None
+    } else {
+        let backoff_secs = 2_i64.pow(next_attempt_num.min(10)).min(300);
+        Some(Utc::now() + ChronoDuration::seconds(backoff_secs))
+    }
+}
+
+fn format_subscriber_summary(event_kind: &str, payload: &serde_json::Value) -> String {
+    match event_kind {
+        "incident_opened" => {
+            let mon = payload["monitor_id"].as_str().unwrap_or("service");
+            let err = payload["last_error"].as_str().unwrap_or("probe failed");
+            format!("[Status] Incident opened for {mon}: {err}")
+        }
+        "incident_updated" => {
+            let inc = payload["incident_id"].as_i64().unwrap_or(0);
+            let phase = payload["phase"].as_str().unwrap_or("update");
+            let body = payload["body"].as_str().unwrap_or("");
+            format!("[Status] Incident #{inc} ({phase}): {body}")
+        }
+        "incident_resolved" => {
+            let mon = payload["monitor_id"].as_str().unwrap_or("service");
+            format!("[Status] Incident resolved for {mon}")
+        }
+        "maintenance_scheduled" => {
+            let title = payload["title"].as_str().unwrap_or("Scheduled maintenance");
+            let start = payload["scheduled_start"].as_str().unwrap_or("");
+            format!("[Status] Maintenance scheduled: {title} at {start}")
+        }
+        _ => format!("[Status] {event_kind}: {payload}"),
+    }
+}
+
+fn format_subscriber_email(
+    sub: &Subscriber,
+    item: &SubscriberOutboxItem,
+) -> (String, String, String) {
+    let unsub_url = item.payload["unsubscribe_url"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("/public/v1/unsubscribe/{}", sub.unsubscribe_token));
+
+    if item.event_kind == "subscriber_confirm" {
+        let confirm_url = item.payload["confirm_url"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("/public/v1/confirm/{}", sub.confirm_token));
+        let subject = "Confirm your status page subscription".to_owned();
+        let text = format!(
+            "Please confirm your status page subscription by visiting:\n{confirm_url}\n\nTo unsubscribe anytime: {unsub_url}"
+        );
+        let html = format!(
+            "<p>Please confirm your status page subscription:</p><p><a href=\"{confirm_url}\">Confirm Subscription</a></p><p><small>Unsubscribe: <a href=\"{unsub_url}\">{unsub_url}</a></small></p>"
+        );
+        return (subject, text, html);
+    }
+
+    let summary = format_subscriber_summary(&item.event_kind, &item.payload);
+    let subject = summary.clone();
+    let text = format!("{summary}\n\nUnsubscribe: {unsub_url}");
+    let html = format!(
+        "<p>{}</p><p><small>Unsubscribe anytime: <a href=\"{unsub_url}\">Unsubscribe</a></small></p>",
+        summary
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+    );
+    (subject, text, html)
 }
 
 fn format_event_summary(event: &serde_json::Value) -> String {
