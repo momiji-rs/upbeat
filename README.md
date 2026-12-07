@@ -2,17 +2,18 @@
 
 Agent-native, high-performance uptime monitor and incident engine built with Rust and SQLite.
 
-`upbeat` combines low-overhead async HTTP(S)/TCP probing, a dynamic multi-monitor scheduler, an anti-flapping incident state machine with diagnostics, WAL-mode single-writer batched SQLite persistence, reliable outbox notifications, an IaC-ready REST API + SSE event stream, and a built-in MCP server for AI agents.
+`upbeat` combines low-overhead async HTTP(S)/TCP/Push probing, a dynamic multi-monitor scheduler, an anti-flapping incident state machine with diagnostics, WAL-mode single-writer batched SQLite persistence with hourly/daily rollups, reliable outbox notifications, an IaC-ready REST API + SSE event stream, an embedded Status Page + SVG badges, a built-in MCP server for AI agents, and a Cloudflare Workers cross-cloud watchdog (`upbeat-edge`).
 
-## Features (v0.3.0)
+## Features (v0.4.0)
 
-- **Multi-website declarative config (`upbeat.toml`)**: Monitor dozens or hundreds of HTTP(S) and TCP endpoints concurrently with groups, tags, and per-monitor thresholds.
+- **Multi-website & Push/Heartbeat monitoring (`upbeat.toml`)**: Monitor HTTP(S), TCP, and passive cronjob heartbeats (`push_token` via `GET/POST /api/v1/push/{token}`) with groups, tags, and per-monitor thresholds.
 - **Rich HTTP(S) & TLS probing**: Supports custom HTTP methods, headers, request bodies, status ranges (`200..=299`), `follow_redirects`, `body_contains` / `body_not_contains` assertions, latency `DEGRADED` thresholds, and X.509 TLS certificate expiry warnings (`tls_warn_days` -> `cert_expiring` events).
 - **Stable dynamic scheduler**: Deterministic startup jitter, global concurrency `Semaphore`, fast-retry confirmation (`retry_interval_secs`), recovery anti-flapping (`confirm_recoveries`), maintenance silencing, and outbound self-connectivity protection.
-- **Single-writer SQLite batcher**: Decouples probes from SQLite via an async batcher + dedicated writer thread (`WAL` + `synchronous = NORMAL`), eliminating `SQLITE_BUSY` under concurrent checks.
+- **Tiered SQLite storage & rollups**: Single-writer batched WAL persistence with `rollups_hourly` / `rollups_daily` (exact p50/p95/p99/max latency) and automated raw check pruning (`PRAGMA incremental_vacuum`).
+- **Embedded Status Page & SVG badges**: Zero-CDN live status UI at `/` & `/status` (powered by SSE) and shields.io-style uptime badges at `/badge/{id}.svg`.
+- **Cross-cloud Dead-Man's-Switch (`edge/upbeat-edge`)**: Optional Cloudflare Workers Durable Object watchdog + edge `/probe` + cached `/status` fallback when your core VPS/cluster goes offline.
 - **Reliable outbox notifications**: Atomically enqueues alert events into SQLite (`notification_outbox`) and delivers with exponential backoff retries to **Webhook (HMAC-SHA256 `X-Upbeat-Signature-256`)**, **Telegram**, **Discord**, and **Slack**.
-- **IaC-ready `axum` REST API v1, SSE & Prometheus**: Full CRUD for monitors & notification channels with scoped bearer tokens (`read_only`, `responder`, `admin`), `/healthz`, `/metrics`, and `GET /api/v1/events/stream` SSE with `Last-Event-ID` cursor replay.
-- **Built-in MCP server (`stdio` & Streamable HTTP `/mcp`)**: Exposes 8 tools (`get_overview`, `list_monitors`, `list_incidents`, `inspect_incident`, `ack_incident`, `add_incident_note`, `trigger_check`, `silence_monitor`) and 3 JSON resources (`upbeat://overview`, `upbeat://incidents/active`, `upbeat://monitors`).
+- **IaC-ready REST API v1, SSE & MCP**: Full CRUD for monitors & notification channels (backed by [`terraform-provider-upbeat`](https://github.com/momiji-rs/terraform-provider-upbeat)), scoped bearer tokens, Prometheus `/metrics`, SSE `/api/v1/events/stream` (`Last-Event-ID`), and MCP over `stdio` & Streamable HTTP `/mcp`.
 
 ## Installation
 
@@ -26,15 +27,22 @@ Or build from source:
 cargo build --release
 ```
 
+## Deployment Options
+
+- **Docker + Litestream (R2/S3 continuous WAL backup)**: See [Dockerfile](Dockerfile), [deploy/docker-compose.yml](deploy/docker-compose.yml), and [deploy/litestream.yml](deploy/litestream.yml).
+- **Hetzner / Linux VPS**: See [deploy/hetzner/upbeat.service](deploy/hetzner/upbeat.service) and [deploy/hetzner/cloud-init.yaml](deploy/hetzner/cloud-init.yaml).
+- **GKE / Kubernetes**: See the single-replica StatefulSet Helm chart in [deploy/helm/upbeat](deploy/helm/upbeat/Chart.yaml).
+- **Cloudflare Workers Edge Watchdog**: See [edge/upbeat-edge](edge/upbeat-edge/wrangler.toml) (`wrangler deploy`).
+
 ## Multi-Website Daemon + API / MCP (`upbeat.toml`)
 
-See [upbeat.example.toml](upbeat.example.toml) for a full configuration template (including `listen`, `api_tokens`, and `[[notification_channels]]`).
+See [upbeat.example.toml](upbeat.example.toml) for a full configuration template.
 
 ```bash
 # Validate configuration
 upbeat config-check --config upbeat.example.toml --json
 
-# Run daemon with HTTP/SSE/MCP server enabled
+# Run daemon with HTTP/SSE/MCP/Status Page enabled
 upbeat daemon --config upbeat.example.toml --listen 127.0.0.1:8080 --json
 ```
 
@@ -50,18 +58,24 @@ upbeat mcp --db upbeat.db
 upbeat mcp --endpoint http://127.0.0.1:8080 --token <RESPONDER_OR_READ_TOKEN>
 ```
 
-### Live Event Streaming (CLI & SSE)
+### Live Event Streaming & Push Heartbeats
 
 ```bash
 # Replay & follow events from a remote daemon via SSE
 upbeat events --endpoint http://127.0.0.1:8080 --token <TOKEN> --since 0 --follow --json
+
+# Trigger a passive cronjob heartbeat ping
+curl -fsS -X POST http://127.0.0.1:8080/api/v1/push/replace-with-cron-secret
 ```
 
-## REST API v1 Endpoints
+## REST API v1 & Status Endpoints
 
+- `GET /`, `GET /status` (Embedded live Status Page) & `GET /badge/{id}.svg` (SVG uptime badge)
 - `GET /healthz` & `GET /metrics` (Prometheus text format)
+- `GET|POST /api/v1/push/{token}` (Passive cronjob heartbeat endpoint)
 - `GET /api/v1/overview?window_hours=24`
 - `GET|POST /api/v1/monitors`, `GET|PUT|DELETE /api/v1/monitors/{id}`
+- `GET /api/v1/monitors/{id}/rollups?granularity=hourly|daily&limit=90`
 - `POST /api/v1/monitors/{id}/check`, `POST /api/v1/monitors/{id}/silence`
 - `GET|POST /api/v1/notification-channels`, `GET|PUT|DELETE /api/v1/notification-channels/{id}`
 - `GET /api/v1/incidents`, `GET /api/v1/incidents/{id}`, `POST /api/v1/incidents/{id}/ack`, `POST /api/v1/incidents/{id}/notes`
@@ -86,34 +100,6 @@ upbeat ack 1 --db upbeat.db --json
 upbeat note 1 "restarted ingress pod" --author agent --db upbeat.db --json
 upbeat events --db upbeat.db --since 0 --limit 100 --json
 ```
-
-## Library Usage
-
-```rust
-use std::time::Duration;
-use upbeat::{MonitorStateMachine, MonitorTarget, Prober, Storage};
-
-#[tokio::main]
-async fn main() -> upbeat::Result<()> {
-    let prober = Prober::new()?;
-    let target = MonitorTarget::parse("https://example.com", 200)?;
-    let result = prober.check("example", &target, Duration::from_secs(5)).await;
-
-    let mut machine = MonitorStateMachine::new(2);
-    let transition = machine.observe(&result);
-
-    let mut store = Storage::open_in_memory()?;
-    let events = store.record_check(&result, &transition)?;
-    println!("emitted {} event(s)", events.len());
-    Ok(())
-}
-```
-
-## Roadmap
-
-- Official Terraform / OpenTofu provider (`momiji-rs/terraform-provider-upbeat`)
-- Hourly/Daily Rollup retention, Push/Heartbeat endpoints, and embedded Web UI / Status Page
-- Cloudflare Workers edge watchdog (`upbeat-edge`) + optional Parquet cold archiving
 
 ## License
 
