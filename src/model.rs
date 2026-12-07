@@ -458,6 +458,32 @@ impl fmt::Display for IncidentState {
     }
 }
 
+/// Structured postmortem remediation action item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemediationItem {
+    /// Concrete follow-up action item.
+    pub item: String,
+    /// Owning team or person.
+    pub owner: String,
+    /// Tracking status (e.g. `"Done"`, `"In Progress"`, `"Planned"`).
+    pub status: String,
+}
+
+/// Structured postmortem / Root Cause Analysis attached to an incident.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentPostmortem {
+    /// Executive incident summary.
+    pub summary: String,
+    /// Technical root cause explanation.
+    pub root_cause: String,
+    /// Optional customer-facing impact summary.
+    #[serde(default)]
+    pub impact_summary: Option<String>,
+    /// Follow-up remediation tasks.
+    #[serde(default)]
+    pub remediation: Vec<RemediationItem>,
+}
+
 /// Persisted outage incident for a monitor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Incident {
@@ -479,6 +505,15 @@ pub struct Incident {
     pub last_error: Option<String>,
     /// Structured diagnostic snapshot captured from the failing probe.
     pub diagnostics: Option<serde_json::Value>,
+    /// Optional human-readable incident title displayed on the public status page.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional severity label (`minor`, `major`, `critical`).
+    #[serde(default)]
+    pub severity: Option<String>,
+    /// Optional structured postmortem / RCA details.
+    #[serde(default)]
+    pub postmortem: Option<IncidentPostmortem>,
 }
 
 /// Timeline annotation attached to an incident by a human or agent.
@@ -820,4 +855,390 @@ impl PartialOrd for EventKind {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// Visual preset template available for the embedded public status page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatusPageTemplate {
+    /// Concept A: Minimal Editorial single-column layout with Light/Dark toggle.
+    #[default]
+    Editorial,
+    /// Concept B: Dark Obsidian Telemetry developer console with sparklines and sticky sidebar.
+    Telemetry,
+    /// Concept C: Warm Modern Bento SaaS layout with tabbed views and incident drawer.
+    Bento,
+    /// Concept D: High-contrast Swiss Technical Matrix with live search and group filter.
+    Matrix,
+}
+
+impl StatusPageTemplate {
+    /// Returns the canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Editorial => "editorial",
+            Self::Telemetry => "telemetry",
+            Self::Bento => "bento",
+            Self::Matrix => "matrix",
+        }
+    }
+}
+
+impl FromStr for StatusPageTemplate {
+    type Err = UpbeatError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "editorial" => Ok(Self::Editorial),
+            "telemetry" => Ok(Self::Telemetry),
+            "bento" => Ok(Self::Bento),
+            "matrix" => Ok(Self::Matrix),
+            other => Err(UpbeatError::Config(format!(
+                "unknown status page template `{other}` (expected editorial, telemetry, bento, or matrix)"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for StatusPageTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Supported HTTP email API transports for public status page subscriptions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmailProviderKind {
+    /// Built-in Resend Emails API format (`POST /emails` with Bearer API key).
+    #[default]
+    Resend,
+    /// Generic HTTP JSON webhook delivering `{ from, to, subject, html, text, event, payload }`.
+    Webhook,
+}
+
+/// Lifecycle phase of a human- or agent-authored public incident update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncidentUpdatePhase {
+    /// Root cause is currently being investigated.
+    Investigating,
+    /// Root cause has been identified and mitigation is underway.
+    Identified,
+    /// Fix has been deployed and system behavior is being monitored.
+    Monitoring,
+    /// Incident is fully resolved and normal service restored.
+    Resolved,
+}
+
+impl IncidentUpdatePhase {
+    /// Returns the canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Investigating => "investigating",
+            Self::Identified => "identified",
+            Self::Monitoring => "monitoring",
+            Self::Resolved => "resolved",
+        }
+    }
+}
+
+impl FromStr for IncidentUpdatePhase {
+    type Err = UpbeatError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "investigating" => Ok(Self::Investigating),
+            "identified" => Ok(Self::Identified),
+            "monitoring" => Ok(Self::Monitoring),
+            "resolved" => Ok(Self::Resolved),
+            other => Err(UpbeatError::NotFound(format!(
+                "unknown incident update phase `{other}`"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for IncidentUpdatePhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured status-page update entry attached to an incident timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IncidentUpdate {
+    /// Unique auto-incremented update ID.
+    pub id: i64,
+    /// Parent incident ID.
+    pub incident_id: i64,
+    /// Current investigation/resolution phase.
+    pub phase: IncidentUpdatePhase,
+    /// Author name or role label.
+    pub author: String,
+    /// Markdown/plain-text update message.
+    pub body: String,
+    /// UTC timestamp when the update was published.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Lifecycle status of a scheduled maintenance window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaintenanceStatus {
+    /// Upcoming scheduled maintenance window.
+    #[default]
+    Scheduled,
+    /// Maintenance work is currently in progress.
+    InProgress,
+    /// Maintenance completed cleanly.
+    Completed,
+    /// Maintenance window was cancelled.
+    Cancelled,
+}
+
+impl MaintenanceStatus {
+    /// Returns the canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "scheduled",
+            Self::InProgress => "in_progress",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl FromStr for MaintenanceStatus {
+    type Err = UpbeatError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "scheduled" => Ok(Self::Scheduled),
+            "in_progress" => Ok(Self::InProgress),
+            "completed" => Ok(Self::Completed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(UpbeatError::NotFound(format!(
+                "unknown maintenance status `{other}`"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for MaintenanceStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Scheduled maintenance window published on the public status page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaintenanceWindow {
+    /// Stable identifier (e.g. `"MAINT-2026-18"`).
+    pub id: String,
+    /// Short maintenance title.
+    pub title: String,
+    /// Description and expected customer impact.
+    pub description: String,
+    /// Current maintenance status.
+    pub status: MaintenanceStatus,
+    /// List of affected monitor IDs.
+    #[serde(default)]
+    pub affected_monitors: Vec<String>,
+    /// UTC start timestamp.
+    pub scheduled_start: DateTime<Utc>,
+    /// UTC end timestamp.
+    pub scheduled_end: DateTime<Utc>,
+    /// UTC creation timestamp.
+    pub created_at: DateTime<Utc>,
+    /// UTC last updated timestamp.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Subscription delivery channel kind for public status page subscribers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriberKind {
+    /// Email notifications via configured HTTP email API (double opt-in required).
+    Email,
+    /// Generic signed HTTP webhook.
+    Webhook,
+    /// Slack incoming webhook URL.
+    Slack,
+    /// Discord incoming webhook URL.
+    Discord,
+}
+
+impl SubscriberKind {
+    /// Returns the canonical lowercase string identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::Webhook => "webhook",
+            Self::Slack => "slack",
+            Self::Discord => "discord",
+        }
+    }
+}
+
+impl FromStr for SubscriberKind {
+    type Err = UpbeatError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "email" => Ok(Self::Email),
+            "webhook" => Ok(Self::Webhook),
+            "slack" => Ok(Self::Slack),
+            "discord" => Ok(Self::Discord),
+            other => Err(UpbeatError::Config(format!(
+                "unknown subscriber kind `{other}` (expected email, webhook, slack, or discord)"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for SubscriberKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Public status page subscriber persisted in SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscriber {
+    /// Unique subscriber identifier.
+    pub id: String,
+    /// Delivery channel type.
+    pub kind: SubscriberKind,
+    /// Email address or webhook URL.
+    pub target: String,
+    /// Optional HMAC-SHA256 secret for webhook subscribers.
+    #[serde(default)]
+    pub secret: Option<String>,
+    /// Whether this subscriber is confirmed (always `true` for webhooks; `true` after double opt-in for email).
+    pub confirmed: bool,
+    /// One-time confirmation token sent via double opt-in email.
+    pub confirm_token: String,
+    /// Persistent unsubscribe token embedded in every notification.
+    pub unsubscribe_token: String,
+    /// Optional monitor ID filter (empty = subscribed to all public monitors).
+    #[serde(default)]
+    pub monitor_ids: Vec<String>,
+    /// Optional single-incident subscription filter.
+    #[serde(default)]
+    pub incident_id: Option<i64>,
+    /// UTC creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Outbound notification record queued for a public status page subscriber.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriberOutboxItem {
+    /// Unique outbox row ID.
+    pub id: i64,
+    /// Target subscriber ID.
+    pub subscriber_id: String,
+    /// Event kind (e.g. `subscriber_confirm`, `incident_opened`, `incident_updated`, `incident_resolved`, `maintenance_scheduled`).
+    pub event_kind: String,
+    /// Structured JSON payload for delivery.
+    pub payload: serde_json::Value,
+    /// Current delivery state.
+    pub status: OutboxStatus,
+    /// Number of delivery attempts so far.
+    pub attempts: u32,
+    /// Last delivery error message, if any.
+    pub last_error: Option<String>,
+    /// Scheduled timestamp for the next retry.
+    pub next_attempt_at: DateTime<Utc>,
+    /// UTC creation timestamp.
+    pub created_at: DateTime<Utc>,
+}
+
+/// Sanitized monitor summary exposed on public status pages (omits internal URLs, headers, and tokens).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicMonitorStatus {
+    /// Monitor identifier.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Optional display group.
+    pub group: Option<String>,
+    /// Tags associated with the monitor.
+    pub tags: BTreeSet<String>,
+    /// Most recent probe status.
+    pub latest_status: Option<ProbeStatus>,
+    /// 24-hour uptime percentage.
+    pub uptime_pct_24h: Option<f64>,
+    /// 90-day uptime percentage.
+    pub uptime_pct_90d: Option<f64>,
+    /// 24-hour median (p50) latency in milliseconds.
+    pub latency_p50_ms: Option<u64>,
+    /// 24-hour 95th percentile latency in milliseconds.
+    pub latency_p95_ms: Option<u64>,
+    /// Most recent probe latency in milliseconds.
+    pub latest_latency_ms: Option<u64>,
+    /// Daily rollup history (up to 90 days, oldest to newest).
+    pub daily_history: Vec<RollupBucket>,
+    /// Recent hourly average latencies (up to 24 points) for sparkline rendering.
+    pub hourly_sparkline: Vec<u64>,
+    /// Whether monitoring is currently paused.
+    pub paused: bool,
+}
+
+/// Sanitized incident record exposed on public status pages and feeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicIncident {
+    /// Unique incident ID.
+    pub id: i64,
+    /// Associated monitor ID.
+    pub monitor_id: String,
+    /// Display name of the associated monitor.
+    pub monitor_name: String,
+    /// Optional human-authored incident title (falls back to generated label in UI).
+    pub title: Option<String>,
+    /// Optional severity label (`minor`, `major`, `critical`).
+    pub severity: Option<String>,
+    /// Incident lifecycle state (`open`, `acknowledged`, `resolved`).
+    pub state: IncidentState,
+    /// UTC timestamp when opened.
+    pub opened_at: DateTime<Utc>,
+    /// UTC timestamp when resolved.
+    pub resolved_at: Option<DateTime<Utc>>,
+    /// Most recent public error message.
+    pub last_error: Option<String>,
+    /// Chronological incident updates authored by responders/agents.
+    pub updates: Vec<IncidentUpdate>,
+    /// Optional postmortem / Root Cause Analysis.
+    pub postmortem: Option<IncidentPostmortem>,
+}
+
+/// Complete sanitized snapshot powering public status pages (`GET /public/v1/status.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublicStatusSnapshot {
+    /// Configured status page title.
+    pub title: String,
+    /// Optional custom domain name.
+    pub domain: Option<String>,
+    /// Configured status page subtitle.
+    pub description: String,
+    /// Selected visual template.
+    pub template: StatusPageTemplate,
+    /// Daemon region label.
+    pub region: String,
+    /// Snapshot generation timestamp in UTC.
+    pub generated_at: DateTime<Utc>,
+    /// Aggregate 90-day uptime SLA across all public monitors.
+    pub overall_uptime_pct_90d: Option<f64>,
+    /// Count of currently active (`open` or `acknowledged`) public incidents.
+    pub open_incidents: usize,
+    /// Sanitized public monitor statuses.
+    pub monitors: Vec<PublicMonitorStatus>,
+    /// Recent and active public incidents (newest first).
+    pub incidents: Vec<PublicIncident>,
+    /// Scheduled and recent maintenance windows.
+    pub maintenances: Vec<MaintenanceWindow>,
 }

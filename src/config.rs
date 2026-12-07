@@ -8,8 +8,8 @@ use serde::Deserialize;
 
 use crate::error::{Result, UpbeatError};
 use crate::model::{
-    ApiScope, EventKind, HttpMethod, MonitorSpec, MonitorTarget, NotificationChannel,
-    NotificationChannelKind, default_notification_events,
+    ApiScope, EmailProviderKind, EventKind, HttpMethod, MonitorSpec, MonitorTarget,
+    NotificationChannel, NotificationChannelKind, StatusPageTemplate, default_notification_events,
 };
 
 const fn default_max_concurrency() -> usize {
@@ -181,6 +181,91 @@ impl DaemonConfig {
     }
 }
 
+fn default_status_page_title() -> String {
+    "upbeat Status".to_owned()
+}
+
+fn default_status_page_description() -> String {
+    "Real-time service status and incident history".to_owned()
+}
+
+fn default_email_api_url() -> String {
+    "https://api.resend.com/emails".to_owned()
+}
+
+/// HTTP email API configuration for public status page double opt-in and incident emails.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct StatusPageEmailConfig {
+    /// Email API transport provider (`resend` or `webhook`).
+    #[serde(default)]
+    pub provider: EmailProviderKind,
+    /// HTTP endpoint URL (defaults to `https://api.resend.com/emails`).
+    #[serde(default = "default_email_api_url")]
+    pub api_url: String,
+    /// Optional Bearer API key (for Resend) or HMAC secret (for webhook email relay).
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// Sender address shown in `From` (e.g. `"Loopwise Status <status@loopwise.com>"`).
+    pub from: String,
+}
+
+/// Public status page theme, branding, allowlist, and email subscription settings.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct StatusPageConfig {
+    /// Whether public status page routes (`/`, `/status`, `/public/v1/*`, `/rss.xml`, `/atom.xml`) are served.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Built-in visual preset template (`editorial`, `telemetry`, `bento`, or `matrix`).
+    #[serde(default)]
+    pub template: StatusPageTemplate,
+    /// Public page title (e.g. `"Loopwise Status"`).
+    #[serde(default = "default_status_page_title")]
+    pub title: String,
+    /// Optional custom public domain (e.g. `"status.loopwise.com"`).
+    #[serde(default)]
+    pub domain: Option<String>,
+    /// Public page subtitle / description.
+    #[serde(default = "default_status_page_description")]
+    pub description: String,
+    /// Optional external support portal link.
+    #[serde(default)]
+    pub support_url: Option<String>,
+    /// Optional custom brand logo image URL.
+    #[serde(default)]
+    pub logo_url: Option<String>,
+    /// Optional local custom HTML template overriding the built-in presets.
+    #[serde(default)]
+    pub custom_html_path: Option<PathBuf>,
+    /// Optional allowlist of monitor IDs exposed publicly (empty = all monitors).
+    #[serde(default)]
+    pub public_monitors: Vec<String>,
+    /// Optional allowlist of monitor group names exposed publicly (empty = all groups).
+    #[serde(default)]
+    pub public_groups: Vec<String>,
+    /// Optional HTTP email API configuration for email subscribers.
+    #[serde(default)]
+    pub email: Option<StatusPageEmailConfig>,
+}
+
+impl Default for StatusPageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            template: StatusPageTemplate::Editorial,
+            title: default_status_page_title(),
+            domain: None,
+            description: default_status_page_description(),
+            support_url: None,
+            logo_url: None,
+            custom_html_path: None,
+            public_monitors: Vec::new(),
+            public_groups: Vec::new(),
+            email: None,
+        }
+    }
+}
+
 /// Parsed and validated multi-monitor configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpbeatConfig {
@@ -190,6 +275,8 @@ pub struct UpbeatConfig {
     pub monitors: Vec<MonitorSpec>,
     /// Validated outbound notification channels.
     pub notification_channels: Vec<NotificationChannel>,
+    /// Public status page settings.
+    pub status_page: StatusPageConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +287,8 @@ struct RawConfigFile {
     monitors: Vec<MonitorEntry>,
     #[serde(default)]
     notification_channels: Vec<NotificationChannelEntry>,
+    #[serde(default)]
+    status_page: StatusPageConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,10 +536,45 @@ impl UpbeatConfig {
             });
         }
 
+        let mut status_page = raw.status_page;
+        if status_page.title.trim().is_empty() {
+            status_page.title = default_status_page_title();
+        }
+        if let Some(ref mut dom) = status_page.domain {
+            let trimmed = dom.trim().to_owned();
+            if trimmed.is_empty() {
+                status_page.domain = None;
+            } else {
+                *dom = trimmed;
+            }
+        }
+        if let Some(ref custom) = status_page.custom_html_path
+            && custom.as_os_str().is_empty()
+        {
+            return Err(UpbeatError::Config(
+                "status_page.custom_html_path cannot be empty".to_owned(),
+            ));
+        }
+        if let Some(ref mut email) = status_page.email {
+            email.from = email.from.trim().to_owned();
+            email.api_url = email.api_url.trim().to_owned();
+            if email.from.is_empty() {
+                return Err(UpbeatError::Config(
+                    "status_page.email.from cannot be empty".to_owned(),
+                ));
+            }
+            if !email.api_url.starts_with("http://") && !email.api_url.starts_with("https://") {
+                return Err(UpbeatError::Config(
+                    "status_page.email.api_url must start with http:// or https://".to_owned(),
+                ));
+            }
+        }
+
         Ok(Self {
             daemon,
             monitors,
             notification_channels,
+            status_page,
         })
     }
 

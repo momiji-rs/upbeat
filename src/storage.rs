@@ -1434,6 +1434,9 @@ fn row_to_incident(row: &rusqlite::Row<'_>) -> rusqlite::Result<Incident> {
         error_class,
         last_error: row.get(7)?,
         diagnostics,
+        title: None,
+        severity: None,
+        postmortem: None,
     })
 }
 
