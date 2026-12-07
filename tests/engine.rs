@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
@@ -7,7 +8,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use upbeat::{
     ErrorClass, EventKind, HttpMethod, IncidentState, MonitorSpec, MonitorStateMachine,
-    MonitorTarget, ProbeResult, ProbeStatus, Prober, Storage, Transition, UpbeatConfig,
+    MonitorTarget, ProbeResult, ProbeStatus, Prober, Storage, StorageWriter, Transition,
+    UpbeatConfig,
 };
 
 fn sample_result(monitor_id: &str, status: ProbeStatus, error: Option<&str>) -> ProbeResult {
@@ -446,4 +448,324 @@ async fn prober_advanced_http_assertions_and_tcp() {
     assert_eq!(r5.region, "eu-central");
 
     server.await.unwrap();
+}
+
+#[test]
+fn model_conversions_display_and_tls_warn_days() {
+    for (raw, expected) in [
+        ("GET", HttpMethod::Get),
+        ("head", HttpMethod::Head),
+        ("Post", HttpMethod::Post),
+        ("PUT", HttpMethod::Put),
+        ("delete", HttpMethod::Delete),
+        ("PATCH", HttpMethod::Patch),
+    ] {
+        let parsed = HttpMethod::from_str(raw).unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_string(), parsed.as_reqwest().as_str());
+    }
+    assert!(HttpMethod::from_str("TRACE").is_err());
+
+    let http_target = MonitorTarget::Http {
+        url: "https://example.com".to_owned(),
+        method: HttpMethod::Get,
+        headers: BTreeMap::new(),
+        body: None,
+        expected_status_min: 200,
+        expected_status_max: 299,
+        follow_redirects: true,
+        body_contains: None,
+        body_not_contains: None,
+        tls_warn_days: Some(14),
+    };
+    assert_eq!(http_target.to_string(), "https://example.com");
+    assert_eq!(http_target.tls_warn_days(), Some(14));
+
+    let tcp_v4 = MonitorTarget::Tcp {
+        host: "127.0.0.1".to_owned(),
+        port: 5432,
+    };
+    assert_eq!(tcp_v4.to_string(), "tcp://127.0.0.1:5432");
+    assert_eq!(tcp_v4.tls_warn_days(), None);
+
+    let tcp_v6 = MonitorTarget::Tcp {
+        host: "::1".to_owned(),
+        port: 8080,
+    };
+    assert_eq!(tcp_v6.to_string(), "tcp://[::1]:8080");
+
+    assert_eq!(ProbeStatus::Up.to_string(), "up");
+    assert_eq!(ProbeStatus::Degraded.to_string(), "degraded");
+    assert_eq!(ProbeStatus::Down.to_string(), "down");
+
+    for (raw, expected) in [
+        ("timeout", ErrorClass::Timeout),
+        ("dns", ErrorClass::Dns),
+        ("connect", ErrorClass::Connect),
+        ("tls", ErrorClass::Tls),
+        ("http_status", ErrorClass::HttpStatus),
+        ("body_assertion", ErrorClass::BodyAssertion),
+        ("other", ErrorClass::Other),
+    ] {
+        let parsed = ErrorClass::from_str(raw).unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_string(), raw);
+    }
+    assert!(ErrorClass::from_str("nope").is_err());
+
+    for (raw, expected) in [
+        ("open", IncidentState::Open),
+        ("acknowledged", IncidentState::Acknowledged),
+        ("resolved", IncidentState::Resolved),
+    ] {
+        let parsed = IncidentState::from_str(raw).unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_string(), raw);
+    }
+    assert!(IncidentState::from_str("closed").is_err());
+
+    for (raw, expected) in [
+        ("check_passed", EventKind::CheckPassed),
+        ("check_degraded", EventKind::CheckDegraded),
+        ("check_failed", EventKind::CheckFailed),
+        ("incident_opened", EventKind::IncidentOpened),
+        ("incident_acknowledged", EventKind::IncidentAcknowledged),
+        ("incident_note_added", EventKind::IncidentNoteAdded),
+        ("incident_resolved", EventKind::IncidentResolved),
+        ("cert_expiring", EventKind::CertExpiring),
+        ("monitor_silenced", EventKind::MonitorSilenced),
+        ("connectivity_guard_tripped", EventKind::ConnectivityGuardTripped),
+    ] {
+        let parsed = EventKind::from_str(raw).unwrap();
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.to_string(), raw);
+    }
+    assert!(EventKind::from_str("unknown").is_err());
+}
+
+#[test]
+fn config_from_file_and_edge_validations() {
+    let example = UpbeatConfig::from_file("upbeat.example.toml").unwrap();
+    assert_eq!(example.monitors.len(), 3);
+    assert_eq!(example.daemon.region, "eu-central");
+
+    // Defaults, clamping, exact expected_status, tcp:// prefix, blank region
+    let minimal = r#"
+[daemon]
+region = "   "
+max_concurrency = 0
+write_batch_size = 0
+write_flush_ms = 1
+
+[[monitors]]
+id = "exact"
+url = "http://localhost:8080"
+expected_status = 204
+
+[[monitors]]
+id = "tcp-prefixed"
+tcp = "tcp://127.0.0.1:5432"
+"#;
+    let parsed = UpbeatConfig::from_toml_str(minimal).unwrap();
+    assert_eq!(parsed.daemon.region, "local");
+    assert_eq!(parsed.daemon.max_concurrency, 1);
+    assert_eq!(parsed.daemon.write_batch_size, 1);
+    assert_eq!(parsed.daemon.write_flush_ms, 10);
+    if let MonitorTarget::Http {
+        expected_status_min,
+        expected_status_max,
+        ..
+    } = &parsed.monitors[0].target
+    {
+        assert_eq!((*expected_status_min, *expected_status_max), (204, 204));
+    } else {
+        panic!("expected http");
+    }
+
+    // Invalid cases
+    for bad in [
+        "[[monitors]]\nid = \"   \"\nurl = \"https://example.com\"",
+        "[[monitors]]\nid = \"both\"\nurl = \"https://a.com\"\ntcp = \"127.0.0.1:80\"",
+        "[[monitors]]\nid = \"bad-url\"\nurl = \"tcp://127.0.0.1:80\"",
+        "[daemon]\nconnectivity_check_targets = [\"invalid\"]",
+    ] {
+        assert!(UpbeatConfig::from_toml_str(bad).is_err());
+    }
+
+    assert!(UpbeatConfig::from_file("/nonexistent/upbeat.toml").is_err());
+}
+
+#[test]
+fn state_machine_reconstruction_still_open_and_interrupted_recovery() {
+    // confirm_failures=0 clamps to 1
+    let mut clamped = MonitorStateMachine::new(0);
+    assert_eq!(clamped.confirm_failures(), 1);
+    let down = sample_result("s", ProbeStatus::Down, Some("err"));
+    assert!(matches!(clamped.observe(&down), Transition::Opened { .. }));
+
+    // Reconstruct from state and observe StillOpen + interrupted recovery
+    let mut fsm = MonitorStateMachine::from_full_state(2, 2, 2, true);
+    assert!(fsm.is_incident_open());
+    assert_eq!(
+        fsm.observe(&down),
+        Transition::StillOpen {
+            failure_count: 3,
+            last_error: Some("err".to_owned()),
+        }
+    );
+
+    let up = sample_result("s", ProbeStatus::Up, None);
+    // 1st UP resets consecutive_failures, recovery counter = 1 (still open)
+    assert_eq!(fsm.observe(&up), Transition::None);
+    assert!(fsm.is_incident_open());
+
+    // Down interrupts recovery and resets recovery counter
+    assert!(matches!(fsm.observe(&down), Transition::StillOpen { .. }));
+
+    // 2 consecutive UPs resolve incident
+    assert_eq!(fsm.observe(&up), Transition::None);
+    assert_eq!(
+        fsm.observe(&up),
+        Transition::Resolved {
+            recovered_after_failures: 1,
+        }
+    );
+    assert!(!fsm.is_incident_open());
+
+    // Compatibility constructor
+    let compat = MonitorStateMachine::from_state(2, 1, false);
+    assert!(!compat.is_incident_open());
+    assert_eq!(compat.consecutive_failures(), 1);
+}
+
+#[tokio::test]
+async fn prober_tcp_degraded_and_connect_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open_addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let (_sock, _) = listener.accept().await.unwrap();
+    });
+
+    let prober = Prober::new().unwrap();
+    let tcp_target = MonitorTarget::Tcp {
+        host: open_addr.ip().to_string(),
+        port: open_addr.port(),
+    };
+    // threshold 0ms so TCP connect >= 0ms or check Up/Degraded
+    let tcp_up = prober.check("tcp", &tcp_target, Duration::from_secs(2)).await;
+    assert_eq!(tcp_up.status, ProbeStatus::Up);
+    srv.await.unwrap();
+
+    // Closed port -> ErrorClass::Connect for both TCP and HTTP
+    let tcp_refused = prober
+        .check("tcp-closed", &tcp_target, Duration::from_secs(2))
+        .await;
+    assert_eq!(tcp_refused.status, ProbeStatus::Down);
+    assert_eq!(tcp_refused.error_class, Some(ErrorClass::Connect));
+
+    let http_closed = MonitorTarget::parse(&format!("http://{open_addr}/"), 200).unwrap();
+    let http_err = prober
+        .check("http-closed", &http_closed, Duration::from_secs(2))
+        .await;
+    assert_eq!(http_err.status, ProbeStatus::Down);
+    assert_eq!(http_err.error_class, Some(ErrorClass::Connect));
+}
+
+#[test]
+fn storage_edge_cases_and_resolution() {
+    let mut store = Storage::open_in_memory().unwrap();
+    assert!(store.record_check_batch(&[]).unwrap().is_empty());
+
+    let spec = sample_spec("edge");
+    store.upsert_monitor(&spec).unwrap();
+
+    // Missing monitor/incident errors
+    assert!(store.silence_monitor("missing", Utc::now()).is_err());
+    assert!(store.add_incident_note(999, "cli", "hi").is_err());
+
+    // Guard event
+    let guard_ev = store
+        .record_connectivity_guard_tripped("edge", &["conn refused".to_owned()])
+        .unwrap();
+    assert_eq!(guard_ev.kind, EventKind::ConnectivityGuardTripped);
+
+    // Open -> Resolve -> list_incidents(false) vs true
+    let down = sample_result("edge", ProbeStatus::Down, Some("boom"));
+    store
+        .record_check(
+            &down,
+            &Transition::Opened {
+                failure_count: 2,
+                last_error: Some("boom".to_owned()),
+            },
+        )
+        .unwrap();
+    assert_eq!(store.list_incidents(false).unwrap().len(), 1);
+
+    let up = sample_result("edge", ProbeStatus::Up, None);
+    let resolved_events = store
+        .record_check(
+            &up,
+            &Transition::Resolved {
+                recovered_after_failures: 2,
+            },
+        )
+        .unwrap();
+    assert!(
+        resolved_events
+            .iter()
+            .any(|e| e.kind == EventKind::IncidentResolved)
+    );
+    assert!(store.list_incidents(false).unwrap().is_empty());
+    assert_eq!(store.list_incidents(true).unwrap().len(), 1);
+
+    let all_events = store.list_events_since(0, 100).unwrap();
+    assert!(all_events.len() >= 4);
+
+    // Delete monitor
+    assert!(store.delete_monitor("edge").unwrap());
+    assert!(!store.delete_monitor("edge").unwrap());
+}
+
+#[tokio::test]
+async fn storage_writer_batch_flush_and_commands() {
+    let store = Storage::open_in_memory().unwrap();
+    let writer = StorageWriter::spawn(store, 5, 25);
+    let mut rx = writer.subscribe_events();
+
+    let spec = sample_spec("w1");
+    writer.upsert_monitor(spec).await.unwrap();
+    assert!(writer.active_incident("w1").await.unwrap().is_none());
+    assert!(writer.silenced_until("w1").await.unwrap().is_none());
+
+    let down = sample_result("w1", ProbeStatus::Down, Some("fail"));
+    let events = writer
+        .record_check(
+            down,
+            Transition::Opened {
+                failure_count: 2,
+                last_error: Some("fail".to_owned()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+
+    // Verify broadcast received both events
+    let e1 = rx.recv().await.unwrap();
+    let e2 = rx.recv().await.unwrap();
+    assert_eq!(e1.kind, EventKind::CheckFailed);
+    assert_eq!(e2.kind, EventKind::IncidentOpened);
+
+    assert!(writer.active_incident("w1").await.unwrap().is_some());
+
+    let until = Utc::now() + ChronoDuration::minutes(5);
+    let sev = writer.silence_monitor("w1", until).await.unwrap();
+    assert_eq!(sev.kind, EventKind::MonitorSilenced);
+    assert!(writer.silenced_until("w1").await.unwrap().is_some());
+
+    writer.flush().await.unwrap();
+    assert!(writer.delete_monitor("w1").await.unwrap());
+    writer.shutdown().await.unwrap();
 }

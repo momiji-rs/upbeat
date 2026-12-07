@@ -424,3 +424,43 @@ fn classify_reqwest_error(err: &reqwest::Error) -> ErrorClass {
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        assert_eq!(truncate_utf8("hello", 10), "hello");
+        assert_eq!(truncate_utf8("hello", 3), "hel");
+        // '中' is 3 bytes in UTF-8; cutting at byte 4 must step back to byte 3
+        let text = "a中b";
+        assert_eq!(truncate_utf8(text, 4), "a中");
+        assert_eq!(truncate_utf8(text, 2), "a");
+        assert_eq!(truncate_utf8(text, 0), "");
+    }
+
+    #[test]
+    fn non_empty_snippet_handles_empty_and_truncates() {
+        assert_eq!(non_empty_snippet(""), None);
+        assert_eq!(non_empty_snippet("ok"), Some("ok".to_owned()));
+        let long = "x".repeat(MAX_SNIPPET_BYTES + 20);
+        let snippet = non_empty_snippet(&long).unwrap();
+        assert_eq!(snippet.len(), MAX_SNIPPET_BYTES);
+    }
+
+    #[test]
+    fn extract_cert_days_remaining_rejects_invalid_der() {
+        assert_eq!(extract_cert_days_remaining(b"not-a-der-cert"), None);
+    }
+
+    #[test]
+    fn classify_latency_status_checks_threshold() {
+        assert_eq!(classify_latency_status(100, None), ProbeStatus::Up);
+        assert_eq!(classify_latency_status(100, Some(100)), ProbeStatus::Up);
+        assert_eq!(
+            classify_latency_status(101, Some(100)),
+            ProbeStatus::Degraded
+        );
+    }
+}
