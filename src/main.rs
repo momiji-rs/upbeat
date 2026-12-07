@@ -361,9 +361,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
 
             let shutdown_token = CancellationToken::new();
             let notifier = Notifier::new()?;
-            let notify_worker = NotifierWorker::spawn(
+            let notify_worker = NotifierWorker::spawn_with_email(
                 notifier,
                 writer.clone(),
+                cfg.status_page.email.clone(),
                 Duration::from_secs(1),
                 5,
                 shutdown_token.clone(),
@@ -374,10 +375,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 shutdown_token.clone(),
             );
             let watchdog_worker = if let Some(wd_cfg) = cfg.daemon.watchdog.clone() {
-                Some(WatchdogSender::spawn(
+                Some(WatchdogSender::spawn_with_status_page(
                     cfg.daemon.db.clone(),
                     cfg.daemon.region.clone(),
                     wd_cfg,
+                    cfg.status_page.clone(),
                     shutdown_token.clone(),
                 )?)
             } else {
@@ -392,7 +394,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     .into_iter()
                     .map(|t| (t.token, t.scope))
                     .collect();
-                let state = ApiState::new(cfg.daemon.db.clone(), writer, handle.clone(), tokens);
+                let state = ApiState::new(cfg.daemon.db.clone(), writer, handle.clone(), tokens)
+                    .with_status_page(cfg.status_page)
+                    .with_region(cfg.daemon.region.clone());
                 let router = build_router(state);
                 let listener = TcpListener::bind(addr).await?;
                 let http_token = shutdown_token.clone();
