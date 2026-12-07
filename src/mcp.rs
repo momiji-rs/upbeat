@@ -14,7 +14,7 @@ use crate::writer::StorageWriter;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
-/// Execution backend for [`handle_jsonrpc`] and [`run_stdio`].
+/// Execution backend for [`McpBackend::handle_jsonrpc`] and [`run_stdio`].
 #[derive(Debug, Clone)]
 pub enum McpBackend {
     /// Serves requests directly from local SQLite (and optional live daemon writer/scheduler).
