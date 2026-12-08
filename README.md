@@ -1,19 +1,25 @@
 # upbeat
 
+[![Crates.io](https://img.shields.io/crates/v/upbeat.svg)](https://crates.io/crates/upbeat)
+[![docs.rs](https://docs.rs/upbeat/badge.svg)](https://docs.rs/upbeat)
+[![OpenTofu Registry](https://img.shields.io/badge/OpenTofu_Registry-momiji--rs%2Fupbeat-FFDA18?logo=opentofu&logoColor=000)](https://search.opentofu.org/provider/momiji-rs/upbeat/latest)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg?logo=rust)](https://www.rust-lang.org)
+[![License](https://img.shields.io/crates/l/upbeat.svg)](#license)
+
 Agent-native, high-performance uptime monitor and incident engine built with Rust and SQLite.
 
-`upbeat` combines low-overhead async HTTP(S)/TCP/Push probing, a dynamic multi-monitor scheduler, an anti-flapping incident state machine with diagnostics, WAL-mode single-writer batched SQLite persistence with hourly/daily rollups, reliable outbox notifications, an IaC-ready REST API + SSE event stream, an embedded Status Page + SVG badges, a built-in MCP server for AI agents, and a Cloudflare Workers cross-cloud watchdog (`upbeat-edge`).
+`upbeat` combines low-overhead async HTTP(S)/TCP/Push probing, a dynamic multi-monitor scheduler, an anti-flapping incident state machine with diagnostics, WAL-mode single-writer batched SQLite persistence with hourly/daily rollups, reliable outbox notifications, an IaC-ready REST API + SSE event stream, 4 pre-compiled public Status Page presets + SVG badges + multi-channel subscriptions, a built-in MCP server for AI agents, and a Cloudflare Workers cross-cloud watchdog (`upbeat-edge`).
 
-## Features (v0.4.0)
+## Features (v0.5.0)
 
 - **Multi-website & Push/Heartbeat monitoring (`upbeat.toml`)**: Monitor HTTP(S), TCP, and passive cronjob heartbeats (`push_token` via `GET/POST /api/v1/push/{token}`) with groups, tags, and per-monitor thresholds.
 - **Rich HTTP(S) & TLS probing**: Supports custom HTTP methods, headers, request bodies, status ranges (`200..=299`), `follow_redirects`, `body_contains` / `body_not_contains` assertions, latency `DEGRADED` thresholds, and X.509 TLS certificate expiry warnings (`tls_warn_days` -> `cert_expiring` events).
 - **Stable dynamic scheduler**: Deterministic startup jitter, global concurrency `Semaphore`, fast-retry confirmation (`retry_interval_secs`), recovery anti-flapping (`confirm_recoveries`), maintenance silencing, and outbound self-connectivity protection.
 - **Tiered SQLite storage & rollups**: Single-writer batched WAL persistence with `rollups_hourly` / `rollups_daily` (exact p50/p95/p99/max latency) and automated raw check pruning (`PRAGMA incremental_vacuum`).
-- **Embedded Status Page & SVG badges**: Zero-CDN live status UI at `/` & `/status` (powered by SSE) and shields.io-style uptime badges at `/badge/{id}.svg`.
-- **Cross-cloud Dead-Man's-Switch (`edge/upbeat-edge`)**: Optional Cloudflare Workers Durable Object watchdog + edge `/probe` + cached `/status` fallback when your core VPS/cluster goes offline.
+- **Public Status Page Presets, Maintenances & Subscriptions (`[status_page]`)**: Serves 4 pre-compiled offline Tailwind CSS templates (`editorial`, `telemetry`, `bento`, `matrix`) + `/incidents/{id}` timelines & postmortems, scheduled maintenance windows, RSS/Atom/JSON feeds, SVG uptime badges, and double opt-in Email (Resend / Email Webhook), signed HMAC Webhook, Slack & Discord subscriptions with Cloudflare Orange Cloud caching (`s-maxage`, `stale-if-error`) or decoupled `upbeat-edge` hosting.
+- **Cross-cloud Dead-Man's-Switch (`edge/upbeat-edge`)**: Cloudflare Workers Durable Object watchdog + edge `/probe` + shared 4-template `/status` failover when your core VPS/cluster goes offline.
 - **Reliable outbox notifications**: Atomically enqueues alert events into SQLite (`notification_outbox`) and delivers with exponential backoff retries to **Webhook (HMAC-SHA256 `X-Upbeat-Signature-256`)**, **Telegram**, **Discord**, and **Slack**.
-- **IaC-ready REST API v1, SSE & MCP**: Full CRUD for monitors & notification channels (backed by [`terraform-provider-upbeat`](https://github.com/momiji-rs/terraform-provider-upbeat)), scoped bearer tokens, Prometheus `/metrics`, SSE `/api/v1/events/stream` (`Last-Event-ID`), and MCP over `stdio` & Streamable HTTP `/mcp`.
+- **IaC-ready REST API v1, SSE & MCP**: Full CRUD for monitors & notification channels (backed by the official OpenTofu provider [`momiji-rs/upbeat`](https://search.opentofu.org/provider/momiji-rs/upbeat/latest)), scoped bearer tokens, Prometheus `/metrics`, SSE `/api/v1/events/stream` (`Last-Event-ID`), and MCP over `stdio` & Streamable HTTP `/mcp`.
 
 ## Installation
 
@@ -83,9 +89,31 @@ upbeat events --endpoint http://127.0.0.1:8080 --token <TOKEN> --since 0 --follo
 curl -fsS -X POST http://127.0.0.1:8080/api/v1/push/replace-with-cron-secret
 ```
 
+## Infrastructure as Code (OpenTofu / Terraform)
+
+Manage monitors and notification channels declaratively using the official OpenTofu Registry provider [`momiji-rs/upbeat`](https://search.opentofu.org/provider/momiji-rs/upbeat/latest) ([source](https://github.com/momiji-rs/terraform-provider-upbeat)):
+
+```hcl
+terraform {
+  required_providers {
+    upbeat = {
+      source  = "momiji-rs/upbeat"
+      version = "~> 0.1"
+    }
+  }
+}
+
+provider "upbeat" {
+  endpoint = "http://127.0.0.1:8080"
+  token    = var.upbeat_admin_token
+}
+```
+
 ## REST API v1 & Status Endpoints
 
-- `GET /`, `GET /status` (Embedded live Status Page) & `GET /badge/{id}.svg` (SVG uptime badge)
+- `GET /`, `GET /status` (Public Status Page; optional `?template=editorial|telemetry|bento|matrix`), `GET /status.css` (Pre-compiled Tailwind CSS), & `GET /incidents/{id}` (Incident & RCA detail)
+- `GET /public/v1/status.json`, `GET /public/v1/incidents/{id}`, `GET /rss.xml`, `GET /atom.xml`, & `GET /badge/{id}.svg`
+- `POST /public/v1/subscribe`, `GET /public/v1/confirm/{token}`, & `GET /public/v1/unsubscribe/{token}`
 - `GET /healthz` & `GET /metrics` (Prometheus text format)
 - `GET|POST /api/v1/push/{token}` (Passive cronjob heartbeat endpoint)
 - `GET /api/v1/overview?window_hours=24`
@@ -93,7 +121,9 @@ curl -fsS -X POST http://127.0.0.1:8080/api/v1/push/replace-with-cron-secret
 - `GET /api/v1/monitors/{id}/rollups?granularity=hourly|daily&limit=90`
 - `POST /api/v1/monitors/{id}/check`, `POST /api/v1/monitors/{id}/silence`
 - `GET|POST /api/v1/notification-channels`, `GET|PUT|DELETE /api/v1/notification-channels/{id}`
-- `GET /api/v1/incidents`, `GET /api/v1/incidents/{id}`, `POST /api/v1/incidents/{id}/ack`, `POST /api/v1/incidents/{id}/notes`
+- `GET /api/v1/incidents`, `GET /api/v1/incidents/{id}`, `POST /api/v1/incidents/{id}/ack`, `POST /api/v1/incidents/{id}/notes`, `POST /api/v1/incidents/{id}/updates`, `PUT /api/v1/incidents/{id}/postmortem`
+- `GET|POST /api/v1/maintenances`, `PUT|DELETE /api/v1/maintenances/{id}`
+- `GET /api/v1/subscribers`, `DELETE /api/v1/subscribers/{id}`
 - `GET /api/v1/events?since=0&limit=50`, `GET /api/v1/events/stream` (SSE with `Last-Event-ID`)
 - `POST /mcp` (Streamable HTTP JSON-RPC 2.0)
 
