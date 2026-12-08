@@ -98,14 +98,14 @@ terraform {
   required_providers {
     upbeat = {
       source  = "momiji-rs/upbeat"
-      version = "~> 0.1"
+      version = "~> 0.2"
     }
   }
 }
 
 provider "upbeat" {
-  endpoint = "http://127.0.0.1:8080"
-  token    = var.upbeat_admin_token
+  endpoint  = "http://127.0.0.1:8080"
+  api_token = var.upbeat_admin_token
 }
 ```
 
